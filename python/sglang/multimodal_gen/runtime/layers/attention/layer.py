@@ -1653,6 +1653,7 @@ class USPAttention(nn.Module):
                 attn_impl=self.attn_impl,
                 is_causal=self.causal,
                 dropout_p=self.dropout_p,
+                comm_quantization=ulysses_fp8_exchange.request_ring_comm_quantization(),
             )
         else:
             # -> [B, S, H_local, D]
@@ -1951,6 +1952,7 @@ class USPAttention(nn.Module):
             attn_impl=self.attn_impl,
             real_seq_len=int(attn_mask_meta["pad_start"]),
             ring_ws=get_ring_parallel_world_size(),
+            comm_quantization=ulysses_fp8_exchange.request_ring_comm_quantization(),
         ).reshape_as(q)
         # Match the Ulysses tail path: masked query rows read as zeros. This
         # rank's chunk covers global rows [rank*chunk, (rank+1)*chunk).
@@ -2309,7 +2311,12 @@ class USPAttention(nn.Module):
         if get_ring_parallel_world_size() > 1:
             assert attn_mask is None, "masked replicated KV does not support ring"
             out_ring, lse_ring = ring_attn(
-                q, k_shard, v_shard, self.attn_impl, return_softmax_lse=True
+                q,
+                k_shard,
+                v_shard,
+                self.attn_impl,
+                return_softmax_lse=True,
+                comm_quantization=ulysses_fp8_exchange.request_ring_comm_quantization(),
             )
             out_rep, lse_rep, *_ = self.attn_impl.forward(
                 q, k_rep, v_rep, attn_metadata=None, return_softmax_lse=True

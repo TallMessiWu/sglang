@@ -35,6 +35,15 @@ def request_comm_quantization() -> str | None:
     return mode if mode in ("fp8", "int8") else None
 
 
+def request_ring_comm_quantization() -> str | None:
+    """Return the requested Ring-SP communication quantization mode, or None."""
+    context = get_forward_context_or_none()
+    batch = None if context is None else context.forward_batch
+    sampling_params = getattr(batch, "sampling_params", None)
+    mode = getattr(sampling_params, "ring_comm_quantization", None)
+    return mode if mode in ("fp8", "int8") else None
+
+
 def request_wants_fp8_exchange() -> bool:
     """Whether the request of this forward pass asked for FP8 Ulysses exchanges."""
     return request_comm_quantization() == "fp8"
