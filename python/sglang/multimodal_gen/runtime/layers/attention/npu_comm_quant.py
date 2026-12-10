@@ -20,7 +20,11 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.layers.usp import (
     _a2a_staging_buffer,
     _usp_all_to_all_single,
+    is_stream_capturing,
     ulysses_group_agrees,
+)
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.utils import is_npu
@@ -32,6 +36,24 @@ _FP8_MAX: float = 448.0
 _INT8_MAX: float = 127.0
 
 
+def _request_comm_quantization(attr_name: str) -> str | None:
+    context = get_forward_context_or_none()
+    batch = None if context is None else context.forward_batch
+    sampling_params = getattr(batch, "sampling_params", None)
+    mode = getattr(sampling_params, attr_name, None)
+    return mode if mode in SUPPORTED_COMM_QUANT_MODES else None
+
+
+def request_comm_quantization() -> str | None:
+    """Return the requested Ulysses communication quantization mode, or None."""
+    return _request_comm_quantization("ulysses_comm_quantization")
+
+
+def request_ring_comm_quantization() -> str | None:
+    """Return the requested Ring-SP communication quantization mode, or None."""
+    return _request_comm_quantization("ring_comm_quantization")
+
+
 def record_bytes(num_tensors: int, head_dim: int) -> int:
     """Byte width of a packed ``uint8`` record holding ``num_tensors`` rows.
 
@@ -41,24 +63,17 @@ def record_bytes(num_tensors: int, head_dim: int) -> int:
     return num_tensors * (head_dim + 4)
 
 
-def is_stream_capturing(device: torch.device) -> bool:
-    """Safely check whether ``device``'s current stream is capturing a graph."""
-    if device.type == "cpu":
-        return False
-    try:
-        device_module = torch.get_device_module(device)
-    except Exception:
-        return False
-    fn = getattr(device_module, "is_current_stream_capturing", None)
-    return bool(fn()) if callable(fn) else False
-
-
-def _is_ascend_950() -> bool:
+def _npu_fp8_quant_supported() -> bool:
+    """Whether the current NPU supports FP8 quantization via the operator registry."""
     if not is_npu():
         return False
-    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+    try:
+        from sgl_kernel_npu.operators.quant import dynamic_mx_quant
+        from sglang.srt.hardware_backend.npu.utils import is_npu_op_supported
 
-    return is_ascend_950()
+        return is_npu_op_supported(dynamic_mx_quant)
+    except Exception:
+        return False
 
 
 def npu_comm_quant_mode_supported(mode: str, device: torch.device) -> bool:
@@ -69,11 +84,11 @@ def npu_comm_quant_mode_supported(mode: str, device: torch.device) -> bool:
         return False
     if mode == "int8":
         return True
-    # FP8 requires torch.float8_e4m3fn and Ascend 950 (Atlas A5+).
-    if not hasattr(torch, "float8_e4m3fn") or not _is_ascend_950():
+    # FP8 requires torch.float8_e4m3fn and NPU FP8 quantization operator support.
+    if not hasattr(torch, "float8_e4m3fn") or not _npu_fp8_quant_supported():
         logger.warning_once(
-            "ulysses_comm_quantization='fp8' requires Ascend 950 and "
-            "torch.float8_e4m3fn; falling back to 16-bit exchanges."
+            "NPU FP8 communication quantization requires torch.float8_e4m3fn and "
+            "FP8 NPU operator support; falling back to 16-bit exchanges."
         )
         return False
     return True

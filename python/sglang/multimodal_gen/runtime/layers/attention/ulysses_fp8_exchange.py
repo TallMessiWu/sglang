@@ -14,34 +14,16 @@ from sglang.kernels.ops.quantization import ulysses_fp8
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     UlyssesQKVFormat,
 )
+from sglang.multimodal_gen.runtime.layers.attention.npu_comm_quant import (
+    request_comm_quantization,
+)
 from sglang.multimodal_gen.runtime.layers.usp import (
     _a2a_staging_buffer,
     _usp_all_to_all_single,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import (
-    get_forward_context_or_none,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
-
-
-def request_comm_quantization() -> str | None:
-    """Return the requested Ulysses communication quantization mode, or None."""
-    context = get_forward_context_or_none()
-    batch = None if context is None else context.forward_batch
-    sampling_params = getattr(batch, "sampling_params", None)
-    mode = getattr(sampling_params, "ulysses_comm_quantization", None)
-    return mode if mode in ("fp8", "int8") else None
-
-
-def request_ring_comm_quantization() -> str | None:
-    """Return the requested Ring-SP communication quantization mode, or None."""
-    context = get_forward_context_or_none()
-    batch = None if context is None else context.forward_batch
-    sampling_params = getattr(batch, "sampling_params", None)
-    mode = getattr(sampling_params, "ring_comm_quantization", None)
-    return mode if mode in ("fp8", "int8") else None
 
 
 def request_wants_fp8_exchange() -> bool:

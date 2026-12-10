@@ -840,24 +840,20 @@ class SamplingParams:
             raise ValueError(
                 "step_precision changes precision per step and needs quality='high'"
             )
-        if self.ulysses_comm_quantization not in (None, "fp8", "int8"):
-            raise ValueError(
-                "ulysses_comm_quantization must be None, 'fp8', or 'int8', got "
-                f"{self.ulysses_comm_quantization!r}"
-            )
-        if self.ulysses_comm_quantization is not None and self.quality == "exact":
-            raise ValueError(
-                "ulysses_comm_quantization is lossy and cannot run with quality='exact'"
-            )
-        if self.ring_comm_quantization not in (None, "fp8", "int8"):
-            raise ValueError(
-                "ring_comm_quantization must be None, 'fp8', or 'int8', got "
-                f"{self.ring_comm_quantization!r}"
-            )
-        if self.ring_comm_quantization is not None and self.quality == "exact":
-            raise ValueError(
-                "ring_comm_quantization is lossy and cannot run with quality='exact'"
-            )
+        for comm_quant_field in (
+            "ulysses_comm_quantization",
+            "ring_comm_quantization",
+        ):
+            comm_quant_val = getattr(self, comm_quant_field)
+            if comm_quant_val not in (None, "fp8", "int8"):
+                raise ValueError(
+                    f"{comm_quant_field} must be None, 'fp8', or 'int8', got "
+                    f"{comm_quant_val!r}"
+                )
+            if comm_quant_val is not None and self.quality == "exact":
+                raise ValueError(
+                    f"{comm_quant_field} is lossy and cannot run with quality='exact'"
+                )
 
         # These are always required to be sane regardless of pipeline.
         if (

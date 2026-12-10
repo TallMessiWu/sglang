@@ -92,7 +92,7 @@ class TestCapabilityContract:
     def test_is_stream_capturing_safe_on_cpu(self):
         assert ncq.is_stream_capturing(torch.device("cpu")) is False
 
-    def test_mode_supported_gates_npu_and_ascend_950(self):
+    def test_mode_supported_gates_npu_and_fp8_operator_capability(self):
         cpu_dev = torch.device("cpu")
         npu_dev = SimpleNamespace(type="npu")
 
@@ -100,14 +100,48 @@ class TestCapabilityContract:
         assert ncq.npu_comm_quant_mode_supported("fp8", cpu_dev) is False
         assert ncq.npu_comm_quant_mode_supported("int4", npu_dev) is False
 
-        # INT8 is supported on any NPU generation (910B / A3 / 950).
-        with patch.object(ncq, "_is_ascend_950", return_value=False):
+        # INT8 is supported on any NPU generation.
+        with patch.object(ncq, "_npu_fp8_quant_supported", return_value=False):
             assert ncq.npu_comm_quant_mode_supported("int8", npu_dev) is True
             assert ncq.npu_comm_quant_mode_supported("fp8", npu_dev) is False
 
-        # FP8 requires Ascend 950 + torch.float8_e4m3fn.
-        with patch.object(ncq, "_is_ascend_950", return_value=True):
+        # FP8 requires operator-registry FP8 quant support + torch.float8_e4m3fn.
+        with patch.object(ncq, "_npu_fp8_quant_supported", return_value=True):
             assert ncq.npu_comm_quant_mode_supported("fp8", npu_dev) is True
+
+    def test_npu_fp8_quant_supported_uses_operator_registry(self):
+        import sys
+        import types
+
+        with patch.object(ncq, "is_npu", return_value=False):
+            assert ncq._npu_fp8_quant_supported() is False
+
+        sentinel_op = object()
+        fake_quant_mod = types.ModuleType("sgl_kernel_npu.operators.quant")
+        fake_quant_mod.dynamic_mx_quant = sentinel_op
+        fake_ops_mod = types.ModuleType("sgl_kernel_npu.operators")
+        fake_ops_mod.quant = fake_quant_mod
+        fake_pkg_mod = types.ModuleType("sgl_kernel_npu")
+        fake_pkg_mod.operators = fake_ops_mod
+
+        fake_npu_utils = types.ModuleType("sglang.srt.hardware_backend.npu.utils")
+        seen = []
+        fake_npu_utils.is_npu_op_supported = lambda op: (seen.append(op) or True)
+
+        with (
+            patch.object(ncq, "is_npu", return_value=True),
+            patch.dict(
+                sys.modules,
+                {
+                    "sgl_kernel_npu": fake_pkg_mod,
+                    "sgl_kernel_npu.operators": fake_ops_mod,
+                    "sgl_kernel_npu.operators.quant": fake_quant_mod,
+                    "sglang.srt.hardware_backend.npu.utils": fake_npu_utils,
+                },
+            ),
+        ):
+            assert ncq._npu_fp8_quant_supported() is True
+            assert seen == [sentinel_op]
 
 
 def _sdpa_attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:

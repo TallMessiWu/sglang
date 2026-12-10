@@ -1,6 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
 import contextlib
+import inspect
 import logging
 import math
 from typing import TYPE_CHECKING
@@ -67,16 +68,19 @@ _A2A_DEVICE_TYPES = ("cuda", "xpu")
 _A2A_STAGING_DEVICE_TYPES = ("cuda", "xpu", "npu")
 
 
-def _is_stream_capturing(device: torch.device) -> bool:
+def is_stream_capturing(device: torch.device) -> bool:
     """Return True when ``device`` is currently recording a device graph."""
     if device.type == "cpu":
         return False
     try:
         device_module = torch.get_device_module(device)
-    except (RuntimeError, AttributeError):
+    except Exception:
         return False
     fn = getattr(device_module, "is_current_stream_capturing", None)
     return bool(fn()) if callable(fn) else False
+
+
+_is_stream_capturing = is_stream_capturing
 
 
 def drop_a2a_staging_buffers() -> None:
@@ -515,20 +519,25 @@ def _usp_input_all_to_all_packed_qkv(
 _GROUP_AGREEMENT: dict[tuple, bool] = {}
 
 
-def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
-    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
-
-    For a rank-local answer (device capability in a mixed group) that decides
-    whether the ranks enter a collective together.
-    """
-    group = get_sp_group().ulysses_group
-    cache_key = (key, group, device)
+def _group_agrees(
+    tag: str | None, group, key, local_ok: bool, device: torch.device
+) -> bool:
+    cache_key = (key, group, device) if tag is None else (tag, key, group, device)
     agreed = _GROUP_AGREEMENT.get(cache_key)
     if agreed is None:
         vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
         agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
     return agreed
+
+
+def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
+    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
+
+    For a rank-local answer (device capability in a mixed group) that decides
+    whether the ranks enter a collective together.
+    """
+    return _group_agrees(None, get_sp_group().ulysses_group, key, local_ok, device)
 
 
 def ring_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
@@ -536,14 +545,7 @@ def ring_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
 
     Mirrors ``ulysses_group_agrees`` for Ring-SP collectives and P2P rotations.
     """
-    group = get_sp_group().ring_group
-    cache_key = ("ring", key, group, device)
-    agreed = _GROUP_AGREEMENT.get(cache_key)
-    if agreed is None:
-        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
-        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
-        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
-    return agreed
+    return _group_agrees("ring", get_sp_group().ring_group, key, local_ok, device)
 
 
 def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
@@ -990,31 +992,38 @@ def _usp_output_all_to_all_varlen(
     return x
 
 
+def _ring_neighbors(ring_pg, ring_rank: int, ring_ws: int) -> tuple[int, int]:
+    """Resolve global ranks of the next and previous peers in ``ring_pg``."""
+    next_global_rank = torch.distributed.get_global_rank(
+        ring_pg, (ring_rank + 1) % ring_ws
+    )
+    prev_global_rank = torch.distributed.get_global_rank(
+        ring_pg, (ring_rank - 1) % ring_ws
+    )
+    return next_global_rank, prev_global_rank
+
+
 def _attn_impl_supports_ring_lse(attn_impl: "AttentionImpl", ndim: int) -> bool:
     """Check whether ``attn_impl`` can return softmax LSE for ring rotation."""
     if attn_impl is None:
         return False
-    supports_fn = getattr(attn_impl, "supports_ring_rotation", None)
-    if callable(supports_fn) and not supports_fn():
+    varlen = ndim == 3
+    supports_lse = getattr(attn_impl, "supports_ring_lse", None)
+    if callable(supports_lse):
+        return bool(supports_lse(varlen=varlen))
+    # Fallback for duck-typed test doubles that do not inherit AttentionImpl.
+    if varlen:
+        return callable(getattr(attn_impl, "forward_ring_kv_chunk", None))
+    forward = getattr(attn_impl, "forward", None)
+    if not callable(forward):
         return False
-    if ndim == 3 and not callable(getattr(attn_impl, "forward_ring_kv_chunk", None)):
+    try:
+        params = inspect.signature(forward).parameters
+    except (TypeError, ValueError):
         return False
-    if ndim != 3 and not callable(getattr(attn_impl, "forward", None)):
-        return False
-
-    # AscendFAImpl: MindIE-SD quantized FA and native MXFP8 FA cannot return
-    # softmax LSE (calling them with return_softmax_lse=True raises).
-    resolve_meta = getattr(attn_impl, "_resolve_metadata", None)
-    get_sd_exec = getattr(attn_impl, "_get_sd_executor", None)
-    if callable(resolve_meta) and callable(get_sd_exec):
-        metadata = resolve_meta(None)
-        if get_sd_exec(metadata) is not None:
-            return False
-        if getattr(attn_impl, "_quant_scheme", None) == "MXFP8" and (
-            metadata is None or getattr(metadata, "precision", None) is None
-        ):
-            return False
-    return True
+    return "return_softmax_lse" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
 
 def _can_use_ring_comm_quant(
@@ -1030,6 +1039,7 @@ def _can_use_ring_comm_quant(
     """Capability contract for quantized Ring-SP KV P2P rotation."""
     if (
         comm_quantization not in ("fp8", "int8")
+        or torch.compiler.is_compiling()
         or is_causal
         or dropout_p != 0.0
         or k.shape != v.shape
@@ -1050,6 +1060,16 @@ def _can_use_ring_comm_quant(
     return ring_group_agrees(
         f"ring_comm_quant_{comm_quantization}", local_ok, k.device
     )
+
+
+def _empty_ring_output(q: torch.Tensor, return_softmax_lse: bool):
+    out = torch.zeros_like(q)
+    if return_softmax_lse:
+        lse_shape = (*q.shape[:-3], q.shape[-2], q.shape[-3])
+        return out, torch.full(
+            lse_shape, float("-inf"), dtype=torch.float32, device=q.device
+        )
+    return out
 
 
 def _ring_attention_quantized(
@@ -1073,6 +1093,9 @@ def _ring_attention_quantized(
     via ``_ring_merge_attention``. Step 0 attends on the original unquantized
     local ``(k, v)`` for zero self-hop loss.
     """
+    if real_seq_len <= 0:
+        return _empty_ring_output(q, return_softmax_lse)
+
     from sglang.multimodal_gen.runtime.layers.attention.npu_comm_quant import (
         dequantize_unpack_records,
         quantize_pack_records,
@@ -1091,12 +1114,7 @@ def _ring_attention_quantized(
         mode,
     )
 
-    next_global_rank = torch.distributed.get_global_rank(
-        ring_pg, (ring_rank + 1) % ring_ws
-    )
-    prev_global_rank = torch.distributed.get_global_rank(
-        ring_pg, (ring_rank - 1) % ring_ws
-    )
+    next_global_rank, prev_global_rank = _ring_neighbors(ring_pg, ring_rank, ring_ws)
 
     rec_width = record_bytes(2, head_dim)
     kv_bufs = [
@@ -1162,6 +1180,9 @@ def _ring_attention_quantized(
                 op.wait()
             pending_ops = None
             cur = nxt
+
+    if out_acc is None:
+        return _empty_ring_output(q, return_softmax_lse)
 
     out = out_acc.to(q.dtype)
     if return_softmax_lse:
@@ -1369,12 +1390,7 @@ def _ring_attention_varlen(
 
     # `isend`/`irecv` (unlike collectives) address peers by global rank even
     # under a sub-group, so resolve this ring's neighbors once up front.
-    next_global_rank = torch.distributed.get_global_rank(
-        ring_pg, (ring_rank + 1) % ring_ws
-    )
-    prev_global_rank = torch.distributed.get_global_rank(
-        ring_pg, (ring_rank - 1) % ring_ws
-    )
+    next_global_rank, prev_global_rank = _ring_neighbors(ring_pg, ring_rank, ring_ws)
 
     # K and V travel as one stacked buffer so each hop is a single P2P
     # send/recv pair instead of two; stacking also makes the buffer

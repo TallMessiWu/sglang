@@ -948,6 +948,21 @@ class AscendFAImpl(AttentionImpl):
             out_dtype=out_dtype,
         )[0]
 
+    def supports_ring_lse(self, *, varlen: bool = False) -> bool:
+        """Whether AscendFAImpl can return softmax LSE for ring merging.
+
+        MindIE-SD quantized executors and native MXFP8 attention do not
+        support ``return_softmax_lse=True``.
+        """
+        metadata = self._resolve_metadata(None)
+        if self._get_sd_executor(metadata) is not None:
+            return False
+        if self._quant_scheme == "MXFP8" and (
+            metadata is None or metadata.precision is None
+        ):
+            return False
+        return True
+
     def forward_ring_kv_chunk(
         self,
         query: torch.Tensor,

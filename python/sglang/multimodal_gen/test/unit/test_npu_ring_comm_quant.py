@@ -15,7 +15,12 @@ from sglang.multimodal_gen.runtime.entrypoints.openai import image_api, video_ap
 from sglang.multimodal_gen.runtime.layers import usp as usp_mod
 from sglang.multimodal_gen.runtime.layers.attention import layer as layer_mod
 from sglang.multimodal_gen.runtime.layers.attention import npu_comm_quant as ncq
-from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
+from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
+    AscendFAImpl,
+)
+from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+    AttentionImpl,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 
 
@@ -54,15 +59,15 @@ class TestRingCommQuantConfig:
             SamplingParams(prompt="p", ring_comm_quantization="int8", quality="exact")
 
     def test_request_ring_comm_quantization_switch(self):
-        assert ulysses_fp8_exchange.request_ring_comm_quantization() is None
+        assert ncq.request_ring_comm_quantization() is None
         for value in (None, "fp8", "int8"):
             batch = SimpleNamespace(
                 sampling_params=SimpleNamespace(ring_comm_quantization=value)
             )
             with set_forward_context(0, None, forward_batch=batch):
-                assert ulysses_fp8_exchange.request_ring_comm_quantization() == value
+                assert ncq.request_ring_comm_quantization() == value
         with set_forward_context(0, None):
-            assert ulysses_fp8_exchange.request_ring_comm_quantization() is None
+            assert ncq.request_ring_comm_quantization() is None
 
     def test_openai_video_api_forwards_ring_comm_quantization(self):
         assert "ring_comm_quantization" in video_api._MULTIPART_EXTRA_FORM_FIELDS
@@ -207,22 +212,52 @@ class TestRingCapabilityContract:
                 q, k, v, impl, "int8", is_causal=False, dropout_p=0.0
             )
 
-        # MindIE-SD quantized FA executor (does not return softmax LSE)
-        sd_impl = SimpleNamespace(
-            _resolve_metadata=lambda m: SimpleNamespace(precision="fp8"),
-            _get_sd_executor=lambda m: object(),
-            forward=lambda *a, **kw: None,
-        )
-        # AscendFAImpl MXFP8 quant scheme (does not return softmax LSE)
-        mxfp8_impl = SimpleNamespace(
-            _resolve_metadata=lambda m: None,
-            _get_sd_executor=lambda m: None,
-            _quant_scheme="MXFP8",
-            forward=lambda *a, **kw: None,
-        )
+        # torch.compiler.is_compiling() rejected
         with (
             patch.object(ncq, "npu_comm_quant_mode_supported", return_value=True),
             patch.object(usp_mod, "ring_group_agrees", return_value=True),
+            patch.object(usp_mod, "_is_stream_capturing", return_value=False),
+            patch.object(torch.compiler, "is_compiling", return_value=True),
+        ):
+            assert not usp_mod._can_use_ring_comm_quant(
+                q, k, v, impl, "int8", is_causal=False, dropout_p=0.0
+            )
+
+        # AscendFAImpl: MindIE-SD quantized FA executor & MXFP8 scheme reject LSE,
+        # while standard BF16 AscendFAImpl accepts it via supports_ring_lse().
+        sd_impl = object.__new__(AscendFAImpl)
+        sd_impl._quant_scheme = None
+        sd_impl._resolve_metadata = lambda m: SimpleNamespace(precision="fp8")
+        sd_impl._get_sd_executor = lambda m: object()
+
+        mxfp8_impl = object.__new__(AscendFAImpl)
+        mxfp8_impl._quant_scheme = "MXFP8"
+        mxfp8_impl._resolve_metadata = lambda m: None
+        mxfp8_impl._get_sd_executor = lambda m: None
+
+        bf16_ascend_impl = object.__new__(AscendFAImpl)
+        bf16_ascend_impl._quant_scheme = None
+        bf16_ascend_impl._resolve_metadata = lambda m: None
+        bf16_ascend_impl._get_sd_executor = lambda m: None
+
+        # Non-ring AttentionImpl subclasses: missing forward_ring_kv_chunk (3D)
+        # or forward() without return_softmax_lse (4D) must fall back safely.
+        class _NonRingAttentionImpl(AttentionImpl):
+            def __init__(self):
+                pass
+
+            def forward(self, query, key, value, attn_metadata):
+                raise NotImplementedError
+
+        non_ring_impl = _NonRingAttentionImpl()
+        q_3d = torch.randn(8, 4, 128, dtype=torch.bfloat16)
+        k_3d = torch.randn(8, 4, 128, dtype=torch.bfloat16)
+        v_3d = torch.randn(8, 4, 128, dtype=torch.bfloat16)
+
+        with (
+            patch.object(ncq, "npu_comm_quant_mode_supported", return_value=True),
+            patch.object(usp_mod, "ring_group_agrees", return_value=True),
+            patch.object(usp_mod, "_is_stream_capturing", return_value=False),
         ):
             assert not usp_mod._can_use_ring_comm_quant(
                 q, k, v, sd_impl, "int8", is_causal=False, dropout_p=0.0
@@ -230,6 +265,48 @@ class TestRingCapabilityContract:
             assert not usp_mod._can_use_ring_comm_quant(
                 q, k, v, mxfp8_impl, "int8", is_causal=False, dropout_p=0.0
             )
+            assert usp_mod._can_use_ring_comm_quant(
+                q, k, v, bf16_ascend_impl, "int8", is_causal=False, dropout_p=0.0
+            )
+            assert not usp_mod._can_use_ring_comm_quant(
+                q, k, v, non_ring_impl, "int8", is_causal=False, dropout_p=0.0
+            )
+            assert not usp_mod._can_use_ring_comm_quant(
+                q_3d, k_3d, v_3d, non_ring_impl, "int8", is_causal=False, dropout_p=0.0
+            )
+
+    @pytest.mark.parametrize("ndim", [3, 4])
+    @pytest.mark.parametrize("return_lse", [False, True])
+    def test_ring_attention_quantized_empty_seq_len_safe(
+        self, ndim: int, return_lse: bool
+    ):
+        shape = (4, 2, 64) if ndim == 3 else (2, 4, 2, 64)
+        q = torch.randn(shape, dtype=torch.bfloat16)
+        k = torch.randn(shape, dtype=torch.bfloat16)
+        v = torch.randn(shape, dtype=torch.bfloat16)
+        impl = _DummyLseAttnImpl()
+
+        res = usp_mod._ring_attention_quantized(
+            q,
+            k,
+            v,
+            attn_impl=impl,
+            real_seq_len=0,
+            ring_ws=2,
+            mode="int8",
+            return_softmax_lse=return_lse,
+        )
+        if return_lse:
+            out, lse = res
+            expected_lse_shape = (2, 4) if ndim == 3 else (2, 2, 4)
+            assert lse.shape == expected_lse_shape
+            assert lse.dtype == torch.float32
+            assert torch.isneginf(lse).all()
+        else:
+            out = res
+        assert out.shape == q.shape
+        assert out.dtype == q.dtype
+        assert torch.equal(out, torch.zeros_like(q))
 
 
 def _cosine_similarity(a: torch.Tensor, b: torch.Tensor) -> float:

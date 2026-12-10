@@ -5,6 +5,7 @@
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import inspect
 from typing import Any, Generic, TypeVar
 
 import torch
@@ -241,6 +242,27 @@ class AttentionImpl(ABC, Generic[T]):
         """
         raise NotImplementedError(
             f"{type(self).__name__} does not implement ring KV-chunk attention"
+        )
+
+    def supports_ring_lse(self, *, varlen: bool = False) -> bool:
+        """Whether this impl can return softmax LSE for ring merging.
+
+        When ``varlen=True`` (3D ``[T, H, D]`` packed chunks), requires the
+        subclass to override ``forward_ring_kv_chunk``. When ``varlen=False``
+        (4D ``[B, S, H, D]``), requires ``forward`` to accept
+        ``return_softmax_lse`` (explicitly or via ``**kwargs``).
+        """
+        if varlen:
+            return (
+                type(self).forward_ring_kv_chunk
+                is not AttentionImpl.forward_ring_kv_chunk
+            )
+        try:
+            params = inspect.signature(self.forward).parameters
+        except (TypeError, ValueError):
+            return False
+        return "return_softmax_lse" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
 
 
