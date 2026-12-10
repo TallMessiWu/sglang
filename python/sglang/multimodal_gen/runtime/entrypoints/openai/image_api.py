@@ -315,6 +315,9 @@ async def generations(
             ulysses_comm_quantization=request_extra_value(
                 request, "ulysses_comm_quantization"
             ),
+            ring_comm_quantization=request_extra_value(
+                request, "ring_comm_quantization"
+            ),
             quality=_runtime_sampling_quality(request.quality),
             output_compression=request.output_compression,
             output_quality=request.output_quality,

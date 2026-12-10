@@ -116,6 +116,7 @@ _MULTIPART_EXTRA_FORM_FIELDS = (
     "cfg_gate_step",
     "enable_cache_dit",
     "quality",
+    "ring_comm_quantization",
     "skip_softmax_params",
     "step_precision",
     "ulysses_comm_quantization",
@@ -288,6 +289,9 @@ def _build_video_sampling_params(request_id: str, request: VideoGenerationsReque
         "step_precision": request_extra_value(request, "step_precision"),
         "ulysses_comm_quantization": request_extra_value(
             request, "ulysses_comm_quantization"
+        ),
+        "ring_comm_quantization": request_extra_value(
+            request, "ring_comm_quantization"
         ),
         "enable_frame_interpolation": request.enable_frame_interpolation,
         "frame_interpolation_exp": request.frame_interpolation_exp,

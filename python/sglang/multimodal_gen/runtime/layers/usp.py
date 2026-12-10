@@ -531,6 +531,21 @@ def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
     return agreed
 
 
+def ring_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
+    """Whether ``local_ok`` holds on every Ring rank; voted once per ``key``.
+
+    Mirrors ``ulysses_group_agrees`` for Ring-SP collectives and P2P rotations.
+    """
+    group = get_sp_group().ring_group
+    cache_key = ("ring", key, group, device)
+    agreed = _GROUP_AGREEMENT.get(cache_key)
+    if agreed is None:
+        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
+        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
+    return agreed
+
+
 def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
     """Ulysses attention over [B, S_local, H, D] shards, exchanged in ``fmt``.
 
@@ -975,6 +990,187 @@ def _usp_output_all_to_all_varlen(
     return x
 
 
+def _attn_impl_supports_ring_lse(attn_impl: "AttentionImpl", ndim: int) -> bool:
+    """Check whether ``attn_impl`` can return softmax LSE for ring rotation."""
+    if attn_impl is None:
+        return False
+    supports_fn = getattr(attn_impl, "supports_ring_rotation", None)
+    if callable(supports_fn) and not supports_fn():
+        return False
+    if ndim == 3 and not callable(getattr(attn_impl, "forward_ring_kv_chunk", None)):
+        return False
+    if ndim != 3 and not callable(getattr(attn_impl, "forward", None)):
+        return False
+
+    # AscendFAImpl: MindIE-SD quantized FA and native MXFP8 FA cannot return
+    # softmax LSE (calling them with return_softmax_lse=True raises).
+    resolve_meta = getattr(attn_impl, "_resolve_metadata", None)
+    get_sd_exec = getattr(attn_impl, "_get_sd_executor", None)
+    if callable(resolve_meta) and callable(get_sd_exec):
+        metadata = resolve_meta(None)
+        if get_sd_exec(metadata) is not None:
+            return False
+        if getattr(attn_impl, "_quant_scheme", None) == "MXFP8" and (
+            metadata is None or getattr(metadata, "precision", None) is None
+        ):
+            return False
+    return True
+
+
+def _can_use_ring_comm_quant(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    attn_impl: "AttentionImpl",
+    comm_quantization: str | None,
+    *,
+    is_causal: bool = False,
+    dropout_p: float = 0.0,
+) -> bool:
+    """Capability contract for quantized Ring-SP KV P2P rotation."""
+    if (
+        comm_quantization not in ("fp8", "int8")
+        or is_causal
+        or dropout_p != 0.0
+        or k.shape != v.shape
+        or k.dtype != v.dtype
+        or k.dtype not in (torch.bfloat16, torch.float16)
+        or k.shape[-1] <= 0
+        or k.shape[-1] % 4 != 0
+        or _is_stream_capturing(k.device)
+        or not _attn_impl_supports_ring_lse(attn_impl, q.ndim)
+    ):
+        return False
+
+    from sglang.multimodal_gen.runtime.layers.attention.npu_comm_quant import (
+        npu_comm_quant_mode_supported,
+    )
+
+    local_ok = npu_comm_quant_mode_supported(comm_quantization, k.device)
+    return ring_group_agrees(
+        f"ring_comm_quant_{comm_quantization}", local_ok, k.device
+    )
+
+
+def _ring_attention_quantized(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    *,
+    attn_impl: "AttentionImpl",
+    real_seq_len: int,
+    ring_ws: int,
+    mode: str,
+    return_softmax_lse: bool = False,
+):
+    """Overlapped double-buffered uint8 P2P Ring attention (FP8 / INT8 KV).
+
+    Packs local ``(k, v)`` once into a contiguous ``uint8`` staging buffer of
+    width ``record_bytes(2, D) = 2 * (D + 4)`` bytes per ``(token, head)`` row
+    (~51.56% of BF16 at ``D=128``), rotates it around the ring via async
+    ``batch_isend_irecv`` issued before each step's local compute, dequantizes
+    remote hops back to 16-bit for ``attn_impl``, and merges partials in FP32
+    via ``_ring_merge_attention``. Step 0 attends on the original unquantized
+    local ``(k, v)`` for zero self-hop loss.
+    """
+    from sglang.multimodal_gen.runtime.layers.attention.npu_comm_quant import (
+        dequantize_unpack_records,
+        quantize_pack_records,
+        record_bytes,
+    )
+
+    ring_pg = get_sp_group().ring_group
+    assert ring_pg is not None, "Ring process group is not initialized."
+    ring_chunk_len = k.shape[-3]
+    head_dim = k.shape[-1]
+    _, ring_rank = get_ring_ctx()
+
+    logger.info_once(
+        "Ring-SP KV P2P rotation carried in NPU %s (ring_comm_quantization=%r)",
+        mode.upper(),
+        mode,
+    )
+
+    next_global_rank = torch.distributed.get_global_rank(
+        ring_pg, (ring_rank + 1) % ring_ws
+    )
+    prev_global_rank = torch.distributed.get_global_rank(
+        ring_pg, (ring_rank - 1) % ring_ws
+    )
+
+    rec_width = record_bytes(2, head_dim)
+    kv_bufs = [
+        _a2a_staging_buffer(
+            f"ring_kv_quant_{i}", (*k.shape[:-1], rec_width), torch.uint8, k.device
+        )
+        for i in range(2)
+    ]
+    quantize_pack_records((k, v), mode, out=kv_bufs[0])
+    cur = 0
+
+    out_acc: torch.Tensor | None = None
+    lse_acc: torch.Tensor | None = None
+    pending_ops = None
+    for step in range(ring_ws):
+        nxt = 1 - cur
+        if step < ring_ws - 1:
+            pending_ops = torch.distributed.batch_isend_irecv(
+                [
+                    torch.distributed.P2POp(
+                        torch.distributed.isend,
+                        kv_bufs[cur],
+                        next_global_rank,
+                        group=ring_pg,
+                    ),
+                    torch.distributed.P2POp(
+                        torch.distributed.irecv,
+                        kv_bufs[nxt],
+                        prev_global_rank,
+                        group=ring_pg,
+                    ),
+                ]
+            )
+
+        src_rank = (ring_rank - step) % ring_ws
+        remote_used = min(
+            max(real_seq_len - src_rank * ring_chunk_len, 0), ring_chunk_len
+        )
+        if remote_used > 0:
+            if step == 0:
+                key = k[..., :remote_used, :, :]
+                value = v[..., :remote_used, :, :]
+            else:
+                key, value = dequantize_unpack_records(
+                    kv_bufs[cur][..., :remote_used, :, :],
+                    num_tensors=2,
+                    head_dim=head_dim,
+                    dtype=k.dtype,
+                    mode=mode,
+                )
+            if q.ndim == 3:
+                step_out, step_lse = attn_impl.forward_ring_kv_chunk(q, key, value)
+            else:
+                step_out, step_lse, *_ = attn_impl.forward(
+                    q, key, value, attn_metadata=None, return_softmax_lse=True
+                )
+            out_acc, lse_acc = _ring_merge_attention(
+                out_acc, lse_acc, step_out, step_lse
+            )
+
+        if pending_ops is not None:
+            for op in pending_ops:
+                op.wait()
+            pending_ops = None
+            cur = nxt
+
+    out = out_acc.to(q.dtype)
+    if return_softmax_lse:
+        # lse_acc is [B, T, H, 1] (or [T, H, 1]) in FP32; return [B, H, T] (or [H, T])
+        # matching _templated_ring_attention / _merge_attention_partials.
+        return out, lse_acc.squeeze(-1).transpose(-2, -1)
+    return out
+
+
 def ring_attn(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -983,6 +1179,7 @@ def ring_attn(
     is_causal: bool = False,
     dropout_p: float = 0.0,
     return_softmax_lse: bool = False,
+    comm_quantization: str | None = None,
 ):
     """
     Ring Attention implementation.
@@ -999,7 +1196,32 @@ def ring_attn(
                    used as the computational kernel.
         is_causal: Whether to apply causal masking.
         dropout_p: Dropout probability.
+        return_softmax_lse: Whether to also return softmax LSE ``[B, H, S]``.
+        comm_quantization: Optional low-bit KV P2P rotation mode
+                           (``"fp8"`` or ``"int8"``); ``None`` keeps the
+                           untouched 16-bit path.
     """
+    if comm_quantization is not None and _can_use_ring_comm_quant(
+        query,
+        key,
+        value,
+        attn_impl,
+        comm_quantization,
+        is_causal=is_causal,
+        dropout_p=dropout_p,
+    ):
+        ring_ws, _ = get_ring_ctx()
+        return _ring_attention_quantized(
+            query,
+            key,
+            value,
+            attn_impl=attn_impl,
+            real_seq_len=ring_ws * key.shape[1],
+            ring_ws=ring_ws,
+            mode=comm_quantization,
+            return_softmax_lse=return_softmax_lse,
+        )
+
     # torch.distributed.tensor.experimental._attention is not a public API,
     from torch.distributed.tensor.experimental._attention import (
         _templated_ring_attention,
@@ -1110,6 +1332,7 @@ def _ring_attention_varlen(
     attn_impl: "AttentionImpl",
     real_seq_len: int,
     ring_ws: int,
+    comm_quantization: str | None = None,
 ) -> torch.Tensor:
     """Ring-rotated varlen attention over one rank's local packed chunk.
 
@@ -1126,6 +1349,19 @@ def _ring_attention_varlen(
     downstream, but must not be corrupted by attending across the padding
     boundary), and a chunk that is entirely padding is skipped outright.
     """
+    if comm_quantization is not None and _can_use_ring_comm_quant(
+        q, k, v, attn_impl, comm_quantization
+    ):
+        return _ring_attention_quantized(
+            q,
+            k,
+            v,
+            attn_impl=attn_impl,
+            real_seq_len=real_seq_len,
+            ring_ws=ring_ws,
+            mode=comm_quantization,
+        )
+
     ring_pg = get_sp_group().ring_group
     assert ring_pg is not None, "Ring process group is not initialized."
     ring_chunk_len = q.shape[-3]

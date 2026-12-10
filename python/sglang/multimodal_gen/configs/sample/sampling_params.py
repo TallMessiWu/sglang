@@ -537,6 +537,11 @@ class SamplingParams:
     # the bytes). An explicit lossy opt-in; not allowed with quality="exact".
     ulysses_comm_quantization: str | None = None
 
+    # "fp8" or "int8": carry Ring-SP KV P2P rotation buffers in E4M3 or
+    # symmetric INT8, one FP32 scale per token and head (about half the bytes).
+    # An explicit lossy opt-in; not allowed with quality="exact".
+    ring_comm_quantization: str | None = None
+
     # Spectrum parameters
     enable_spectrum: bool = False
     spectrum_params: Any = None  # SpectrumParams
@@ -843,6 +848,15 @@ class SamplingParams:
         if self.ulysses_comm_quantization is not None and self.quality == "exact":
             raise ValueError(
                 "ulysses_comm_quantization is lossy and cannot run with quality='exact'"
+            )
+        if self.ring_comm_quantization not in (None, "fp8", "int8"):
+            raise ValueError(
+                "ring_comm_quantization must be None, 'fp8', or 'int8', got "
+                f"{self.ring_comm_quantization!r}"
+            )
+        if self.ring_comm_quantization is not None and self.quality == "exact":
+            raise ValueError(
+                "ring_comm_quantization is lossy and cannot run with quality='exact'"
             )
 
         # These are always required to be sane regardless of pipeline.
