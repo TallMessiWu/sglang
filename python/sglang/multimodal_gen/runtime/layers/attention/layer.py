@@ -45,7 +45,10 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 
 # a module import: it imports this package back, so its names resolve at call time
-from sglang.multimodal_gen.runtime.layers.attention import ulysses_fp8_exchange
+from sglang.multimodal_gen.runtime.layers.attention import (
+    npu_comm_quant,
+    ulysses_fp8_exchange,
+)
 from sglang.multimodal_gen.runtime.layers.attention.autotune import (
     install as install_attention_backend_autotune,
 )
@@ -1668,9 +1671,9 @@ class USPAttention(nn.Module):
         """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
 
         The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
-        fewer of them on the wire. A request that opted into FP8 exchanges
-        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
-        None when neither applies.
+        fewer of them on the wire. A request that opted into low-bit exchanges
+        (``ulysses_comm_quantization="fp8"`` or ``"int8"``) gets them for a
+        16-bit backend. None when neither applies.
         """
         if (
             torch.compiler.is_compiling()
@@ -1678,22 +1681,33 @@ class USPAttention(nn.Module):
         ):
             return None
         qkv_format = None
+        ulysses_group = get_sp_group().ulysses_group
         # duck-typed impls that are not AttentionImpl subclasses offer no format
         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
         if envs.SGLANG_DIFFUSION_ULYSSES_QKV_FORMAT and offer is not None:
-            qkv_format = offer(q, k, v, get_sp_group().ulysses_group)
+            qkv_format = offer(q, k, v, ulysses_group)
         world = get_ulysses_parallel_world_size()
-        if (
-            qkv_format is None
-            and ulysses_fp8_exchange.request_wants_fp8_exchange()
-            and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
-        ):
-            metadata = get_forward_context().attn_metadata
-            qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
-                lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
-                world,
-                q.shape[-1],
-            )
+        mode = ulysses_fp8_exchange.request_comm_quantization()
+        if qkv_format is None and mode is not None:
+            if mode == "fp8" and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(
+                q, k, v, world
+            ):
+                metadata = get_forward_context().attn_metadata
+                qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
+                    lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                    world,
+                    q.shape[-1],
+                )
+            elif npu_comm_quant.NpuLowBitExchangeFormat.supports(
+                q, k, v, world, mode, group=ulysses_group
+            ):
+                metadata = get_forward_context().attn_metadata
+                qkv_format = npu_comm_quant.NpuLowBitExchangeFormat(
+                    lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
+                    world,
+                    q.shape[-1],
+                    mode=mode,
+                )
         if qkv_format is None:
             return None
         return ulysses_attention_in_format(qkv_format, q, k, v)
