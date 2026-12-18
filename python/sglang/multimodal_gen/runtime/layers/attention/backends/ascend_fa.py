@@ -1,10 +1,11 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cached_property
+from importlib import import_module
 from inspect import signature
 from itertools import pairwise
 from numbers import Integral
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_args, get_origin
 
 import torch
 
@@ -239,6 +240,7 @@ class AscendFAMetadata:
     fp8_fa_mode: str | None = "HIGH_PRECISION"
     head_chunk_size: int = 4
     qk_rotation: bool | None = None
+    comm_dtype: str = "none"
 
 
 class AscendFAMetadataBuilder(AttentionMetadataBuilder):
@@ -250,6 +252,9 @@ class AscendFAMetadataBuilder(AttentionMetadataBuilder):
     ) -> AscendFAMetadata:
         config = attention_backend_config or {}
         precision = config.get("precision")
+        comm_dtype = config.get("comm_dtype", "none")
+        if comm_dtype not in ("none", "fp8_e4m3", "mxfp8"):
+            raise ValueError("comm_dtype must be none, fp8_e4m3, or mxfp8")
         if "precision" in config and (not isinstance(precision, str) or not precision):
             raise ValueError("precision must be a non-empty string")
         if "fp8_fa_mode" in config and precision != "fp8":
@@ -260,6 +265,7 @@ class AscendFAMetadataBuilder(AttentionMetadataBuilder):
             raise ValueError("Quantized Ascend FA does not support Ring/LSE")
         return AscendFAMetadata(
             precision=precision,
+            comm_dtype=comm_dtype,
             fp8_fa_mode=config.get("fp8_fa_mode", "HIGH_PRECISION"),
             head_chunk_size=config.get("head_chunk_size", 4),
             qk_rotation=config.get("qk_rotation"),
@@ -351,13 +357,11 @@ class AscendFAImpl(AttentionImpl):
         return attn_metadata if isinstance(attn_metadata, AscendFAMetadata) else None
 
     @cached_property
-    def _bf16_usp(
-        self,
-    ) -> Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor]] | None:
+    def _usp_sdk(self):
         try:
-            from mindiesd.layers.usp import usp_attention
-
-            signature(usp_attention).bind(
+            sdk = import_module("mindiesd.layers.usp")
+            api = signature(sdk.usp_attention)
+            api.bind(
                 None,
                 None,
                 None,
@@ -366,58 +370,203 @@ class AscendFAImpl(AttentionImpl):
                 backend="npu_fa",
                 comm_dtype="none",
             )
-        except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+        except (
+            AttributeError,
+            ImportError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+        ):
+            return None, set(), ()
+        # Some builds expose a narrower public Literal for the codec.
+        annotation = getattr(api.parameters.get("comm_dtype"), "annotation", None)
+        codecs = (
+            get_args(annotation)
+            if get_origin(annotation) is Literal
+            else ("fp8_e4m3", "mxfp8")
+        )
+        return sdk, api.parameters.keys(), codecs
+
+    def _usp_exchange(self, metadata, q, k, v, group, compute_available):
+        from sglang.multimodal_gen.runtime.layers.usp import ulysses_group_capabilities
+
+        sdk, parameters, codecs = self._usp_sdk
+        comm = metadata.comm_dtype
+        capture = getattr(
+            getattr(torch, "npu", None), "is_current_stream_capturing", None
+        )
+        # A failed probe must propagate before any exchange. Treating it as
+        # eager could admit a stale positive reuse vote during capture.
+        capturing = callable(capture) and capture()
+        codec = (
+            comm in codecs
+            and "comm_tensors" in parameters
+            and hasattr(torch, "float8_e4m3fn")
+        )
+        mx = metadata.precision == comm == "mxfp8"
+        probe = getattr(sdk, "supports_mxfp8_usp_reuse", None)
+        reuse = (
+            mx
+            and not capturing
+            and callable(probe)
+            and probe(q, k, v, ulysses_group=group)
+        )
+        algorithm = getattr(sdk, "MXFP8_USP_REUSE_ALGORITHM", None)
+
+        # Never key on a local capability: every rank must enter the vote
+        # together. Capture may use a warmed codec, but never reuse payloads.
+        quant_config = self._extra_impl_args.get("quant_config")
+        key = (
+            "mindiesd",
+            metadata.precision,
+            type(quant_config),
+            comm,
+            q.shape,
+            q.dtype,
+        )
+        local: tuple[bool, ...] = (compute_available,)
+        if comm != "none":
+            local += (
+                codec,
+                not reuse,
+                reuse and algorithm == "A",
+                reuse and algorithm == "B",
+            )
+        agreed = ulysses_group_capabilities(key, local, q.device, cached_only=capturing)
+        if not agreed[0]:
             return None
-        return usp_attention
+        if comm == "none":
+            return comm, "none", "uncompressed"
+        _, can_compress, dequant, use_a, use_b = agreed
+        if not can_compress:
+            logger.warning_once(
+                "Cannot compress QKV with %s on all ranks (comm_unavailable). Using original precision.",
+                comm,
+            )
+            return "none", "comm_unavailable", "uncompressed"
+        if not mx:
+            return comm, "none", "dequant"
+        if capturing or dequant:
+            if reuse:
+                raise RuntimeError(
+                    "MindIE-SD USP reuse capability changed after agreement"
+                )
+            logger.warning_once(
+                "MXFP8 USP reuse is unavailable. QKV will be dequantized after exchange."
+            )
+            return comm, "reuse_unavailable", "dequant"
+        if use_a or use_b:
+            if not reuse or algorithm != ("A" if use_a else "B"):
+                raise RuntimeError(
+                    "MindIE-SD USP reuse capability changed after agreement"
+                )
+            return comm, "none", f"reuse algorithm={algorithm}"
+        logger.warning_once(
+            "Ranks disagree on MXFP8 USP reuse (reuse_mismatch). Using uncompressed QKV."
+        )
+        return "none", "reuse_mismatch", "uncompressed"
 
     def forward_usp(self, query, key, value, group, attn_metadata):
-        from sglang.multimodal_gen.runtime.layers.usp import ulysses_group_agrees
-
-        metadata = self._resolve_metadata(attn_metadata)
-        precision = metadata.precision if metadata is not None else None
-        # Dense Ulysses has rank-consistent shapes and layer settings. The
-        # SDK's npu_fa path always uses head_dim**-0.5.
-        if (
-            self.causal
-            or self._is_cross_attention
-            or precision not in (None, "bf16")
-            or query.ndim != 4
-            or not query.shape == key.shape == value.shape
-            or not query.dtype == key.dtype == value.dtype == torch.bfloat16
-            or not query.device == key.device == value.device
-            or query.shape[2] % torch.distributed.get_world_size(group)
-            or self.softmax_scale != query.shape[-1] ** -0.5
-        ):
+        metadata = self._resolve_metadata(attn_metadata) or AscendFAMetadata()
+        precision = metadata.precision or "bf16"
+        if self.causal or self._is_cross_attention:
             return None
-
-        # Every rank votes, including ranks without the SDK. The cache key
-        # describes the shared layer configuration, never a local capability.
-        provider = self._bf16_usp
-        native_mx = precision is None and self._quant_scheme is not None
-        quant_config = self._extra_impl_args.get("quant_config")
-        supported = ulysses_group_agrees(
-            ("mindiesd_bf16", precision, type(quant_config)),
-            provider is not None and not native_mx,
-            query.device,
-        )
         shape = "x".join(map(str, query.shape))
-        if not supported:
+        native_mx = metadata.precision is None and self._quant_scheme is not None
+
+        def decline(reason):
+            if metadata.comm_dtype != "none":
+                logger.warning_once(
+                    "Cannot use %s QKV exchange (%s). Keeping SGLang's uncompressed exchange.",
+                    metadata.comm_dtype,
+                    reason,
+                )
             if not native_mx:
                 logger.info_once(
-                    "USP backend=sglang precision=bf16 comm_dtype=none "
-                    "qkv_shape=%s reason=usp_unavailable",
+                    "USP backend=sglang precision=%s comm_dtype=none qkv_shape=%s reason=%s",
+                    precision,
                     shape,
+                    reason,
                 )
             return None
-        assert provider is not None
-        output = provider(
+
+        if (
+            precision not in ("bf16", "fp8", "mxfp8")
+            or query.ndim != 4
+            or not query.shape == key.shape == value.shape
+            or not query.dtype == key.dtype == value.dtype
+            or not query.device == key.device == value.device
+            or query.dtype not in (torch.bfloat16, torch.float16)
+            or not query.numel()
+            or query.shape[-1] != self._head_size
+        ):
+            return decline("incompatible_input")
+        world = torch.distributed.get_world_size(group)
+        if query.shape[2] % world:
+            return decline("incompatible_input")
+        executor = self._get_sd_executor(metadata)
+        options: dict[str, Any] = {}
+        if precision == "mxfp8":
+            # Match quant_attention's batch isolation for misaligned V blocks.
+            if query.shape[-1] % 64 or (
+                query.shape[0] > 1 and query.shape[1] * world % 64
+            ):
+                return decline("mxfp8_layout")
+            rotation = executor._get_rotation(query)
+            options.update(
+                precision=precision,
+                q_rot=rotation,
+                k_rot=rotation,
+                scale=executor.softmax_scale,
+                fia_head_chunk_size=executor.head_chunk_size or None,
+            )
+        elif self.softmax_scale != query.shape[-1] ** -0.5:
+            return decline("custom_scale")
+        elif precision == "fp8":
+            # Legacy quant_fa is HIGH_PRECISION (7/7/7) with 128-column
+            # blocks. D256 and the C8V16 modes need quant_attention instead.
+            mode = executor.fp8_fa_mode
+            if (
+                query.shape[0] != 1
+                or query.shape[-1] == 256
+                or mode is not None
+                and (not isinstance(mode, str) or mode.upper() != "HIGH_PRECISION")
+            ):
+                return decline("block_fp8_mode")
+        elif query.dtype != torch.bfloat16:
+            return decline("input_dtype")
+
+        sdk, parameters, _ = self._usp_sdk
+        selected = self._usp_exchange(
+            metadata,
+            query,
+            key,
+            value,
+            group,
+            sdk is not None and not native_mx and options.keys() <= parameters,
+        )
+        if selected is None:
+            return decline("usp_unavailable")
+        comm, reason, exchange = selected
+        assert sdk is not None
+        if precision == "fp8":
+            # Block USP takes no rotation kwargs. Rotate local shards only
+            # after agreement so a fallback still sees the original inputs.
+            rotation = executor._get_rotation(query)
+            if rotation is not None:
+                query, key = query @ rotation, key @ rotation
+        if comm != "none":
+            options["comm_tensors"] = ("q", "k", "v")
+        output = sdk.usp_attention(
             query,
             key,
             value,
             ulysses_group=group,
             layout="BSND",
-            backend="npu_fa",
-            comm_dtype="none",
+            backend="npu_fa" if precision == "bf16" else "quant_fa",
+            comm_dtype=comm,
+            **options,
         )
         if (
             not isinstance(output, torch.Tensor)
@@ -429,9 +578,13 @@ class AscendFAImpl(AttentionImpl):
                 "MindIE-SD USP returned an invalid local attention output"
             )
         logger.info_once(
-            "USP backend=mindiesd precision=bf16 comm_dtype=none "
-            "qkv_shape=%s reason=none",
+            "USP backend=mindiesd precision=%s comm_dtype=%s "
+            "qkv_shape=%s reason=%s exchange=%s",
+            precision,
+            comm,
             shape,
+            reason,
+            exchange,
         )
         return output
 

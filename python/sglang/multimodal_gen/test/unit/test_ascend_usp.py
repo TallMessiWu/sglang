@@ -274,3 +274,255 @@ def test_broken_optional_sdk_still_votes(monkeypatch, group, qkv, native):
     monkeypatch.setattr(dist, "all_reduce", vote)
     torch.testing.assert_close(run(qkv), qkv[0])
     assert vote.call_args.args[0].item() == 0
+
+
+@pytest.mark.parametrize("comm", [None, "", "fp8", "MXFP8", 4])
+def test_rejects_invalid_comm_before_exchange(group, qkv, native, comm):
+    with pytest.raises(ValueError, match="comm_dtype"):
+        run(qkv, {"comm_dtype": comm})
+    native.assert_not_called()
+
+
+@pytest.fixture
+def quant_sdk(monkeypatch):
+    quant = Mock(side_effect=lambda q, *a, **kw: q)
+    provider = Mock(side_effect=lambda q, *a, **kw: q)
+
+    def usp_attention(
+        q,
+        k,
+        v,
+        *,
+        precision=None,
+        comm_tensors=None,
+        q_rot=None,
+        k_rot=None,
+        scale=None,
+        fia_head_chunk_size=None,
+        **options,
+    ):
+        return provider(
+            q,
+            k,
+            v,
+            precision=precision,
+            comm_tensors=comm_tensors,
+            q_rot=q_rot,
+            k_rot=k_rot,
+            scale=scale,
+            fia_head_chunk_size=fia_head_chunk_size,
+            **options,
+        )
+
+    sdk = SimpleNamespace(usp_attention=usp_attention)
+    monkeypatch.setitem(sys.modules, "mindiesd", SimpleNamespace(quant_attention=quant))
+    monkeypatch.setitem(sys.modules, "mindiesd.layers.usp", sdk)
+    return sdk, provider, quant
+
+
+@pytest.mark.parametrize("rotation", ["online", "offline", "disabled"])
+def test_native_usp_preserves_scale_and_rotation(
+    group, qkv, native, quant_sdk, rotation
+):
+    _, provider, quant = quant_sdk
+    shards = tuple(x[:1] for x in qkv)
+    config = {"precision": "mxfp8", "head_chunk_size": 3}
+    if rotation == "disabled":
+        config.update(qk_rotation=False, comm_dtype="none")
+    options = {
+        "softmax_scale": 0.37,
+        "quant_config": SimpleNamespace(use_offline_qk_rotation=rotation == "offline"),
+    }
+    torch.testing.assert_close(run(shards, config, options=options), shards[0])
+    provider.assert_called_once()
+    args, kw = provider.call_args
+    assert args[0] is shards[0] and args[1] is shards[1]
+    assert kw["backend"] == "quant_fa" and kw["precision"] == "mxfp8"
+    assert kw["scale"] == 0.37 and kw["fia_head_chunk_size"] == 3
+    assert kw["q_rot"] is kw["k_rot"]
+    assert (kw["q_rot"] is not None) == (rotation == "online")
+    assert kw["comm_dtype"] == "none"
+    quant.assert_not_called()
+    native.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mode, scale, delegated",
+    [
+        ("high_precision", 0.125, True),
+        ("HIGH_PRECISION", 0.0, False),
+        ("C8V16", 0.125, False),
+        ("C8V16_TILING512", 0.125, False),
+    ],
+)
+def test_block_fp8_preserves_mode_scale_and_rotation(
+    group, qkv, native, quant_sdk, mode, scale, delegated
+):
+    _, provider, quant = quant_sdk
+    config = {"precision": "fp8", "fp8_fa_mode": mode}
+    shards = tuple(x[:1] for x in qkv)
+    run(shards, config, options={"softmax_scale": scale})
+    if delegated:
+        provider.assert_called_once()
+        args, kw = provider.call_args
+        assert kw["backend"] == "quant_fa"
+        assert kw["precision"] in (None, "fp8")
+        assert kw["q_rot"] is kw["k_rot"] is None
+        assert not torch.equal(args[0], shards[0])
+        torch.testing.assert_close(args[2], shards[2])
+        native.assert_not_called()
+        quant.assert_not_called()
+    else:
+        provider.assert_not_called()
+        assert quant.call_args.kwargs["fp8_fa_mode"] == mode
+        assert quant.call_args.kwargs["scale"] == scale
+
+
+@pytest.mark.parametrize("precision", ["bf16", "fp8", "mxfp8"])
+@pytest.mark.parametrize("comm", ["fp8_e4m3", "mxfp8"])
+def test_compression_is_input_only(
+    group, qkv, native, quant_sdk, precision, comm, caplog
+):
+    _, provider, quant = quant_sdk
+    caplog.set_level("INFO", logger=ascend_fa.__name__)
+    shards = tuple(x[:1, :3] for x in qkv)
+    config = {"precision": precision, "comm_dtype": comm, "qk_rotation": False}
+    torch.testing.assert_close(run(shards, config), shards[0])
+    kw = provider.call_args.kwargs
+    assert kw["comm_tensors"] == ("q", "k", "v") and kw["comm_dtype"] == comm
+    assert (
+        f"USP backend=mindiesd precision={precision} comm_dtype={comm}" in caplog.text
+    )
+    if precision == comm == "mxfp8":
+        assert "dequant" in caplog.text and "reuse_unavailable" in caplog.text
+    quant.assert_not_called()
+    native.assert_not_called()
+
+
+@pytest.mark.parametrize("algorithm", ["A", "B"])
+def test_graph_capture_keeps_compression_without_reuse(
+    monkeypatch, group, qkv, native, quant_sdk, caplog, algorithm
+):
+    sdk, provider, _ = quant_sdk
+    caplog.set_level("INFO", logger=ascend_fa.__name__)
+    capture = False
+    monkeypatch.setattr(
+        torch,
+        "npu",
+        SimpleNamespace(is_current_stream_capturing=lambda: capture),
+        raising=False,
+    )
+    sdk.MXFP8_USP_REUSE_ALGORITHM = algorithm
+    sdk.supports_mxfp8_usp_reuse = lambda q, k, v, *, ulysses_group: not capture
+    config = {"precision": "mxfp8", "comm_dtype": "mxfp8"}
+    shards = tuple(x.repeat(1, 16 if algorithm == "A" else 32, 1, 1) for x in qkv)
+    run(shards, config)
+    assert f"exchange=reuse algorithm={algorithm}" in caplog.text
+    capture = True
+    caplog.clear()
+    monkeypatch.setattr(
+        dist, "all_reduce", lambda *a, **kw: pytest.fail("vote during capture")
+    )
+    run(shards, config)
+    assert "exchange=dequant" in caplog.text
+    assert provider.call_args.kwargs["comm_dtype"] == "mxfp8"
+
+
+def test_unavailable_codec_preserves_compute_without_compression(
+    group, qkv, native, quant_sdk, caplog
+):
+    sdk, provider, quant = quant_sdk
+
+    def no_qkv_selection(
+        q,
+        k,
+        v,
+        *,
+        precision=None,
+        scale=None,
+        q_rot=None,
+        k_rot=None,
+        fia_head_chunk_size=None,
+        **kw,
+    ):
+        return provider(q, k, v, precision=precision, **kw)
+
+    sdk.usp_attention = no_qkv_selection
+    run(tuple(x[:1] for x in qkv), {"precision": "mxfp8", "comm_dtype": "fp8_e4m3"})
+    assert provider.call_args.kwargs["precision"] == "mxfp8"
+    assert provider.call_args.kwargs["comm_dtype"] == "none"
+    assert "fp8_e4m3" in caplog.text and "comm_unavailable" in caplog.text
+    native.assert_not_called()
+    quant.assert_not_called()
+
+
+def test_mixed_reuse_builds_fall_back_before_exchange(
+    group, monkeypatch, qkv, native, quant_sdk, caplog
+):
+    sdk, provider, quant = quant_sdk
+    sdk.MXFP8_USP_REUSE_ALGORITHM = "B"
+    sdk.supports_mxfp8_usp_reuse = lambda *a, **kw: True
+    # Ranks agree on computation and the codec, but no shared reuse path.
+    votes = torch.tensor([1, 1, 0, 0, 0])
+    monkeypatch.setattr(dist, "all_reduce", lambda t, **kw: t.copy_(votes))
+    shards = tuple(x[:1].repeat(1, 32, 1, 1) for x in qkv)
+    run(shards, {"precision": "mxfp8", "comm_dtype": "mxfp8"})
+    assert provider.call_args.kwargs["comm_dtype"] == "none"
+    assert "reuse_mismatch" in caplog.text
+    native.assert_not_called()
+    quant.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["old_sdk", "unaligned_batch", "custom_scale"])
+def test_unsupported_computation_reports_original_exchange(
+    group, qkv, native, quant_sdk, caplog, mode
+):
+    sdk, provider, quant = quant_sdk
+    config = {
+        "precision": "fp8" if mode == "custom_scale" else "mxfp8",
+        "comm_dtype": "mxfp8",
+    }
+    shards = qkv if mode == "unaligned_batch" else tuple(x[:1, :2] for x in qkv)
+    options = {"softmax_scale": 0.37} if mode == "custom_scale" else {}
+    if mode == "old_sdk":
+        sdk.usp_attention = lambda q, k, v, **kw: pytest.fail(
+            "Block FP8 cannot substitute for MXFP8"
+        )
+    caplog.set_level("INFO", logger=ascend_fa.__name__)
+    torch.testing.assert_close(run(shards, config, options=options), shards[0])
+    assert quant.call_args.kwargs["precision"] == config["precision"]
+    assert quant.call_count == len(shards[0])
+    assert "USP backend=sglang" in caplog.text and "comm_dtype=none" in caplog.text
+    assert any(rec.levelname == "WARNING" for rec in caplog.records)
+    provider.assert_not_called()
+
+
+def test_never_reuses_stale_positive_vote(monkeypatch, group, qkv, native, quant_sdk):
+    sdk, provider, _ = quant_sdk
+    sdk.MXFP8_USP_REUSE_ALGORITHM = "B"
+    sdk.supports_mxfp8_usp_reuse = lambda *a, **kw: True
+    shards = tuple(x.repeat(1, 16, 1, 1) for x in qkv)
+    config = {"precision": "mxfp8", "comm_dtype": "mxfp8"}
+    vote = Mock()
+    monkeypatch.setattr(dist, "all_reduce", vote)
+    run(shards, config)
+    sdk.supports_mxfp8_usp_reuse = lambda *a, **kw: False
+    with pytest.raises(RuntimeError, match="changed"):
+        run(shards, config)
+    provider.assert_called_once()
+    vote.assert_called_once()
+
+
+def test_build_with_only_e4m3_cannot_use_mxfp8_codec(group, qkv, native, quant_sdk):
+    from typing import Literal
+
+    sdk, provider, _ = quant_sdk
+
+    def e4m3(
+        q, k, v, *, comm_dtype: Literal["none", "fp8_e4m3"], comm_tensors=None, **kw
+    ):
+        return provider(q, k, v, comm_dtype=comm_dtype, **kw)
+
+    sdk.usp_attention = e4m3
+    run(qkv, {"precision": "bf16", "comm_dtype": "mxfp8"})
+    assert provider.call_args.kwargs["comm_dtype"] == "none"

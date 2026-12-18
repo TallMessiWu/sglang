@@ -496,23 +496,29 @@ def _usp_input_all_to_all_packed_qkv(
     return q, k, v
 
 
-_GROUP_AGREEMENT: dict[tuple, bool] = {}
+_GROUP_AGREEMENT: dict[tuple, tuple[bool, ...]] = {}
 
 
-def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
-    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``.
-
-    For a rank-local answer (device capability in a mixed group) that decides
-    whether the ranks enter a collective together.
-    """
+def ulysses_group_capabilities(
+    key, local: tuple[bool, ...], device: torch.device, *, cached_only: bool = False
+) -> tuple[bool, ...]:
+    """Intersect rank-local capabilities in one vote per rank-consistent key."""
     group = get_sp_group().ulysses_group
     cache_key = (key, group, device)
     agreed = _GROUP_AGREEMENT.get(cache_key)
     if agreed is None:
-        vote = torch.tensor([int(local_ok)], dtype=torch.int32, device=device)
+        if cached_only:
+            # Captured graphs cannot synchronize the host to read a new vote.
+            return (False,) * len(local)
+        vote = torch.tensor(local, dtype=torch.int32, device=device)
         dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
-        agreed = _GROUP_AGREEMENT[cache_key] = bool(vote.item())
+        agreed = _GROUP_AGREEMENT[cache_key] = tuple(map(bool, vote.tolist()))
     return agreed
+
+
+def ulysses_group_agrees(key, local_ok: bool, device: torch.device) -> bool:
+    """Whether ``local_ok`` holds on every Ulysses rank; voted once per ``key``."""
+    return ulysses_group_capabilities(key, (local_ok,), device)[0]
 
 
 def ulysses_attention_in_format(fmt, q, k, v) -> torch.Tensor:
