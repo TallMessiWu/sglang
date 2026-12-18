@@ -1,5 +1,7 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import cached_property
+from inspect import signature
 from itertools import pairwise
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -347,6 +349,91 @@ class AscendFAImpl(AttentionImpl):
             context = get_forward_context_or_none()
             attn_metadata = context.attn_metadata if context is not None else None
         return attn_metadata if isinstance(attn_metadata, AscendFAMetadata) else None
+
+    @cached_property
+    def _bf16_usp(
+        self,
+    ) -> Callable[..., torch.Tensor | tuple[torch.Tensor, torch.Tensor]] | None:
+        try:
+            from mindiesd.layers.usp import usp_attention
+
+            signature(usp_attention).bind(
+                None,
+                None,
+                None,
+                ulysses_group=None,
+                layout="BSND",
+                backend="npu_fa",
+                comm_dtype="none",
+            )
+        except (ImportError, OSError, RuntimeError, TypeError, ValueError):
+            return None
+        return usp_attention
+
+    def forward_usp(self, query, key, value, group, attn_metadata):
+        from sglang.multimodal_gen.runtime.layers.usp import ulysses_group_agrees
+
+        metadata = self._resolve_metadata(attn_metadata)
+        precision = metadata.precision if metadata is not None else None
+        # Dense Ulysses has rank-consistent shapes and layer settings. The
+        # SDK's npu_fa path always uses head_dim**-0.5.
+        if (
+            self.causal
+            or self._is_cross_attention
+            or precision not in (None, "bf16")
+            or query.ndim != 4
+            or not query.shape == key.shape == value.shape
+            or not query.dtype == key.dtype == value.dtype == torch.bfloat16
+            or not query.device == key.device == value.device
+            or query.shape[2] % torch.distributed.get_world_size(group)
+            or self.softmax_scale != query.shape[-1] ** -0.5
+        ):
+            return None
+
+        # Every rank votes, including ranks without the SDK. The cache key
+        # describes the shared layer configuration, never a local capability.
+        provider = self._bf16_usp
+        native_mx = precision is None and self._quant_scheme is not None
+        quant_config = self._extra_impl_args.get("quant_config")
+        supported = ulysses_group_agrees(
+            ("mindiesd_bf16", precision, type(quant_config)),
+            provider is not None and not native_mx,
+            query.device,
+        )
+        shape = "x".join(map(str, query.shape))
+        if not supported:
+            if not native_mx:
+                logger.info_once(
+                    "USP backend=sglang precision=bf16 comm_dtype=none "
+                    "qkv_shape=%s reason=usp_unavailable",
+                    shape,
+                )
+            return None
+        assert provider is not None
+        output = provider(
+            query,
+            key,
+            value,
+            ulysses_group=group,
+            layout="BSND",
+            backend="npu_fa",
+            comm_dtype="none",
+        )
+        if (
+            not isinstance(output, torch.Tensor)
+            or output.shape != query.shape
+            or output.dtype != query.dtype
+            or output.device != query.device
+        ):
+            raise RuntimeError(
+                "MindIE-SD USP returned an invalid local attention output"
+            )
+        logger.info_once(
+            "USP backend=mindiesd precision=bf16 comm_dtype=none "
+            "qkv_shape=%s reason=none",
+            shape,
+        )
+        return output
 
     def _get_sd_executor(self, metadata: AscendFAMetadata | None):
         if metadata is None or metadata.precision in (None, "bf16"):

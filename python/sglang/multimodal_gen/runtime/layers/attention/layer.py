@@ -1598,7 +1598,7 @@ class USPAttention(nn.Module):
             and not qkv_pre_all_to_all
             and get_ring_parallel_world_size() == 1
         ):
-            out = self._forward_in_qkv_format(q, k, v)
+            out = self._forward_ulysses_backend(q, k, v, ctx_attn_metadata)
             if out is not None:
                 return out
 
@@ -1682,21 +1682,26 @@ class USPAttention(nn.Module):
 
         return out
 
-    def _forward_in_qkv_format(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+    def _forward_ulysses_backend(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, metadata
     ) -> torch.Tensor | None:
-        """Dense Ulysses attention exchanged in the backend's own Q/K/V format.
-
-        The same bytes as the BF16 exchange (UlyssesQKVFormat's contract) with
-        fewer of them on the wire. A request that opted into FP8 exchanges
-        (``ulysses_comm_quantization="fp8"``) gets them for a 16-bit backend.
-        None when neither applies.
-        """
+        """Try a complete USP backend, then the existing QKV format offers."""
         if (
             torch.compiler.is_compiling()
             or get_request_skip_softmax_params() is not None
         ):
             return None
+        forward_usp = getattr(type(self.attn_impl), "forward_usp", None)
+        if (
+            forward_usp not in (None, AttentionImpl.forward_usp)
+            and not ulysses_fp8_exchange.request_wants_fp8_exchange()
+        ):
+            out = self.attn_impl.forward_usp(
+                q, k, v, get_sp_group().ulysses_group, metadata
+            )
+            if out is not None:
+                return out
+
         qkv_format = None
         # duck-typed impls that are not AttentionImpl subclasses offer no format
         offer = getattr(self.attn_impl, "ulysses_qkv_format", None)
@@ -1708,7 +1713,6 @@ class USPAttention(nn.Module):
             and ulysses_fp8_exchange.request_wants_fp8_exchange()
             and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
         ):
-            metadata = get_forward_context().attn_metadata
             qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(
                 lambda q, k, v: self.attn_impl.forward(q, k, v, metadata),
                 world,

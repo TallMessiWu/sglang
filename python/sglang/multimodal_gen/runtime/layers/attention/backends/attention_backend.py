@@ -200,6 +200,21 @@ class AttentionImpl(ABC, Generic[T]):
         backend cannot serve these inputs that way."""
         return False
 
+    def forward_usp(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        group,
+        attn_metadata: T,
+    ) -> torch.Tensor | None:
+        """Own both exchanges and dense attention for local BSND shards.
+
+        Return the local output, or decline on all ranks before exchanging
+        data. Once communication starts, failures must propagate.
+        """
+        return None
+
     def ulysses_qkv_format(
         self,
         query: torch.Tensor,
