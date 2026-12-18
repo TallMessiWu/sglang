@@ -17,6 +17,8 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 
 @pytest.fixture
 def group(monkeypatch):
+    # The CPU loopback group has no CUDA IPC peers, even on GPU test hosts.
+    monkeypatch.setenv("SGLANG_DIFFUSION_IPC_A2A", "0")
     group = object()
     sp = SimpleNamespace(
         ulysses_group=group, ulysses_shm_handle=None, ring_group=object()
