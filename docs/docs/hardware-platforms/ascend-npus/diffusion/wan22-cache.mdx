@@ -1,0 +1,126 @@
+---
+title: "Evaluate Wan2.2 feature caching on Ascend"
+sidebarTitle: "Wan2.2 feature caching"
+description: "Compare Cache-DiT and calibrated TeaCache with MXFP weights and classifier-free guidance on Ascend 950DT."
+---
+
+Use a fixed video request to check whether reusing transformer features saves
+time at an acceptable quality cost. Start with text-only generation on
+Wan2.2 TI2V-5B. Compare serial classifier-free guidance (CFG) on one NPU with
+one CFG branch per device on two NPUs. Keep tensor and sequence parallelism at
+one so the comparison isolates CFG.
+
+These are evaluation configurations. Measure each combination on your own
+hardware before using it in production.
+
+## Prepare your environment
+
+1. On Linux, follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation)
+   for the Ascend 950DT. Use a matched stack. For example, the B060 image
+   pairs CANN 9.2.0 and TorchNPU 2.13.0 with `sgl-kernel-npu` 2026.11.0.post17.
+2. Install the diffusion dependencies for your NPU build. The NPU package
+   pins `cache-dit==1.3.5`. Record your SGLang revision and installed versions.
+3. Set `MODEL_PATH` to a local copy of `Wan-AI/Wan2.2-TI2V-5B-Diffusers`
+   with the original BF16 weights. Reserve two NPUs. The example uses devices
+   0 and 1 and assumes a fresh shell with no cache overrides.
+
+## Compare Cache-DiT with full computation
+
+The following Bash function uses runtime MXFP8 weight quantization for the
+DiT and BF16 attention. It keeps the number of denoising steps and both CFG
+branches fixed. Each invocation starts a new process, so use these commands
+for a functional check.
+
+```bash
+export MODEL_PATH=/models/Wan2.2-TI2V-5B-Diffusers
+
+run_wan22_cfg() {
+  local cards="$1" cache="$2" devices=0
+  if [[ "$cards" == 2 ]]; then devices=0,1; fi
+  ASCEND_RT_VISIBLE_DEVICES="$devices" sglang generate \
+    --model-path "$MODEL_PATH" --quantization mxfp8 \
+    --num-gpus "$cards" --cfg-parallel-size "$cards" --tp-size 1 --sp-degree 1 \
+    --performance-mode manual --dit-layerwise-offload false --use-fsdp-inference false \
+    --attention-backend fa --attention-backend-config '{"precision":"bf16"}' \
+    --enable-torch-compile false --enable-breakable-cuda-graph false \
+    --enable-cache-dit "$cache" --cache-dit-params '{"residual_diff_threshold":0.24}' \
+    --prompt "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage." \
+    --negative-prompt "blurry, static, distorted, captions, watermark" \
+    --height 704 --width 1280 --num-frames 81 --adjust-frames false \
+    --num-inference-steps 40 --seed 42 --guidance-scale 5 --cfg-gate-step 1 \
+    --save-output --output-file-name "wan-mxfp8-cfg${cards}-cache-${cache}.mp4"
+}
+
+run_wan22_cfg 1 false
+run_wan22_cfg 1 true
+run_wan22_cfg 2 false
+run_wan22_cfg 2 true
+```
+
+Use a distinct output directory for each weight source. Repeat the four runs
+after making one of the following changes.
+
+| Weight source | Change to the example |
+| --- | --- |
+| BF16 reference | Keep the original weights and omit `--quantization mxfp8`. |
+| Runtime MXFP4 | Keep the original weights and use `--quantization mxfp4_npu`. |
+| Offline MXFP8 or MXFP4 | Point `MODEL_PATH` at the corresponding [ModelSlim checkpoint](/docs/hardware-platforms/ascend-npus/optimization/quantization). Omit the quantization flag so SGLang reads the per-layer metadata. |
+
+Confirm the DiT linear method on both ranks. A message about attention
+precision alone cannot establish which weights were used. If cached runs
+lose detail or introduce flicker, lower `residual_diff_threshold` and repeat
+the comparison. If no blocks are skipped, check the warmup steps and
+[Cache-DiT settings](/docs/sglang-diffusion/cache_dit). Breakable graph
+capture takes precedence over Cache-DiT, so keep it disabled.
+
+## Test TeaCache separately
+
+Wan2.2 TI2V-5B has no built-in TeaCache coefficients. Enabling the flag
+alone will not skip blocks. Collect uncached trajectories on a separate set
+of prompts and seeds. For each weight source, fit the change in transformer
+output against the relative L1 change in the time embedding. Select the
+threshold and skip window on calibration data. Validate them on held-out
+inputs before sharing coefficients across precisions.
+
+For the [Python interface](/docs/sglang-diffusion/teacache), pass the fitted
+parameters with the same sampling settings as your control. The function
+below takes a `DiffGenerator`, the control request dictionary and a dictionary
+of calibrated `TeaCacheParams` fields. Include `coefficients`, `teacache_thresh`,
+`start_skipping`, `end_skipping` and `use_ret_steps=False` for time embeddings.
+
+```python
+from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
+
+def generate_with_teacache(generator, control, fitted):
+    params = TeaCacheParams(**fitted)
+    if not params.get_coefficients() or params.teacache_thresh <= 0:
+        raise ValueError("Provide calibrated coefficients and a positive threshold")
+    request = dict(control, enable_cache_dit=False, enable_teacache=True,
+                   teacache_params=params)
+    return generator.generate(sampling_params_kwargs=request)
+```
+
+## Extend the comparison to both A14B experts
+
+Use 1280×720, 81 frames and 40 steps for each model. Check the high-noise
+and low-noise transformers separately. Each must compute its first step
+before reusing its own features. Keep TeaCache disabled until you have
+calibrated the relevant model and experts.
+
+| Model | Inputs and guidance | Weight comparison |
+| --- | --- | --- |
+| `Wan-AI/Wan2.2-T2V-A14B-Diffusers` | Text only, `--guidance-scale 4 --guidance-scale-2 3` | BF16 and runtime MXFP8 |
+| `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | Use the same 1280×720 PNG with `--image-path` and the same motion prompt in every run. Set both guidance scales to 3.5. | BF16 and offline MXFP8 |
+
+## Verify reuse and quality
+
+- In one process, run the same request with caching off, on, then off again.
+  Check per-branch block counts, the CFG combination at each step and the
+  final uncached output. A successful video alone cannot demonstrate reuse.
+- Compare pre-encode RGB against the uncached output at the **same precision
+  and CFG topology**. Use BF16 as a second reference. Report PSNR and SSIM,
+  inspect temporal changes and check for frozen or corrupted frames.
+- Time repeated, warmed requests without profiling hooks. Report median and
+  range for denoising time, end-to-end request time and peak allocated memory
+  across ranks. Exclude model loading and file writes. Keep caching optional
+  if the quality cost is too high or the end-to-end gain is inconsistent.
