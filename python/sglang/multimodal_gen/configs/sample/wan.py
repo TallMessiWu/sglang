@@ -237,10 +237,41 @@ class Wan2_2_Base_SamplingParams(SamplingParams):
         "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走"
     )
 
-    # TODO(Wan2.2): TeaCache coefficients need to be calibrated for Wan2.2 by
-    # profiling L1 distances across timesteps. Until then, teacache_params is None
-    # and enable_teacache will be accepted but silently no-op.
-    # Consider using Cache-DiT (SGLANG_CACHE_DIT_ENABLED=1) as an alternative.
+
+# Ascend 950DT, six text prompts per precision. Fit relative time-embedding
+# changes to block-output changes and target 25% reuse within steps [5, 39).
+_TI2V_TEACACHE = {
+    "bf16": (
+        0.07302393,
+        (
+            -3145.2635002706647,
+            1525.0403395050703,
+            -255.8723657728175,
+            18.320554056288056,
+            -0.4068784087856827,
+        ),
+    ),
+    "mxfp8": (
+        0.10334089,
+        (
+            -2411.8119913857804,
+            1135.3636726219931,
+            -182.54765988639105,
+            12.661628269280012,
+            -0.2235960979762273,
+        ),
+    ),
+    "mxfp4_npu": (
+        0.25070293,
+        (
+            2226.7209494700014,
+            -1422.8175032079819,
+            317.94324191313365,
+            -26.903051625379778,
+            1.006147641145811,
+        ),
+    ),
+}
 
 
 @dataclass
@@ -263,6 +294,26 @@ class Wan2_2_TI2V_5B_SamplingParam(Wan2_2_Base_SamplingParams):
             (704, 1280),  # 9:16-ish
         ]
     )
+
+    def resolve_teacache(self, precision: str) -> TeaCacheParams | None:
+        """Resolve a fresh calibration for the supported text-only schedule."""
+        if (
+            self.image_path
+            or (self.height, self.width, self.num_frames) != (704, 1280, 81)
+            or self.num_inference_steps != 40
+            or self.guidance_scale != 5.0
+            or self.step_precision is not None
+            or precision not in _TI2V_TEACACHE
+        ):
+            return None
+        threshold, coefficients = _TI2V_TEACACHE[precision]
+        return TeaCacheParams(
+            coefficients=list(coefficients),
+            teacache_thresh=threshold,
+            use_ret_steps=False,
+            start_skipping=5,
+            end_skipping=-1,
+        )
 
     def _request_size_multiple(self, pipeline_config) -> int | None:
         from sglang.multimodal_gen.configs.pipeline_configs.wan import (

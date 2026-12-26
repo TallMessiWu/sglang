@@ -159,6 +159,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.w
     expand_wan_ti2v_timestep,
     prepare_wan_ti2v_latents,
     prepare_wan_ti2v_sp_inputs,
+    prepare_wan_ti2v_teacache,
     should_apply_wan_ti2v,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
@@ -1422,6 +1423,14 @@ class DenoisingStage(PipelineStage):
             cache_dit_num_inference_steps = num_inference_steps
 
         freshly_loaded = load_transformer_if_needed(self, server_args)
+
+        if current_platform.is_npu() and batch.enable_teacache:
+            prepare_wan_ti2v_teacache(
+                batch=batch,
+                transformer=self.transformer,
+                server_args=server_args,
+                cache_dit=self._cache_dit_requested_for_batch(batch),
+            )
 
         self._maybe_enable_cache_dit_and_torch_compile(
             cache_dit_num_inference_steps, batch
