@@ -239,11 +239,20 @@ class Wan2_2_Base_SamplingParams(SamplingParams):
 
     def __post_init__(self) -> None:
         super().__post_init__()
-        if self.enable_teacache and self.teacache_params is None:
+        if not self.enable_teacache:
+            return
+        params = self.teacache_params
+        coefficients = params.get_coefficients() if params is not None else []
+        if (
+            not coefficients
+            or not np.isfinite(coefficients).all()
+            or not np.isfinite(params.teacache_thresh)
+            or params.teacache_thresh <= 0
+        ):
             logger.warning_once(
-                "Disabling TeaCache for %s because it has no calibrated parameters. "
+                "Disabling TeaCache for %s because calibration is missing or invalid. "
                 "All denoising steps will run without TeaCache reuse. "
-                "Pass model-specific teacache_params to enable it.",
+                "Pass teacache_params with finite coefficients and a positive threshold.",
                 type(self).__name__,
             )
             self.enable_teacache = False
