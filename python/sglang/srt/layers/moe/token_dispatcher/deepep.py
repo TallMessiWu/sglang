@@ -790,6 +790,14 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         topk_output: TopKOutput,
     ):
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
+        if _is_npu and self.use_mxfp8:
+            # DeepEP allocates flat scales, while GMM consumes pairs per row.
+            width = hidden_states.shape[-1]
+            if width != self.hidden_size or width <= 0 or width % 64:
+                raise ValueError(
+                    "DeepEP normal MXFP8 requires hidden_size to match the input "
+                    "and be a positive multiple of 64"
+                )
         topk_ids = topk_ids.to(torch.int64)
         hidden_states = self._quantize_dispatch_input(hidden_states)
         previous_event = Buffer.capture() if self.async_finish else None
@@ -857,6 +865,23 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
             hidden_states, hidden_states_scale = hidden_states
         else:
             hidden_states_scale = None
+
+        if _is_npu and self.use_mxfp8:
+            from sglang.srt.hardware_backend.npu.moe.routing import normal_mxfp8_scale
+
+            if len(num_recv_tokens_per_expert) != self.num_local_experts:
+                raise ValueError(
+                    "DeepEP normal MXFP8 requires counts for every local expert"
+                )
+            hidden_states_scale = normal_mxfp8_scale(
+                hidden_states,
+                hidden_states_scale,
+                hidden_size=self.hidden_size,
+                counts=num_recv_tokens_per_expert,
+            )
+            logger.info_once(
+                "DeepEP normal dispatch received MXFP8 E4M3 with E8M0 scales."
+            )
 
         return DeepEPNormalDispatchOutput(
             hidden_states,

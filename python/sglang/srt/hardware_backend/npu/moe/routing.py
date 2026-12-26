@@ -74,6 +74,40 @@ def normalize_mxfp_scale(scale: Optional[torch.Tensor]) -> Optional[torch.Tensor
     return scale.reshape(scale.shape[0], scale.shape[1] // 2, 2)
 
 
+def normal_mxfp8_scale(
+    x: torch.Tensor,
+    scale: Optional[torch.Tensor],
+    *,
+    hidden_size: int,
+    counts: list[int],
+) -> torch.Tensor:
+    if (
+        x.dtype != torch.float8_e4m3fn
+        or x.ndim != 2
+        or x.shape[1] != hidden_size
+        or scale is None
+        or scale.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+    ):
+        raise ValueError(
+            f"DeepEP normal MXFP8 requires E4M3 rows of width {hidden_size} "
+            "and E8M0 block scales. Check the DeepEP wheel or use BF16."
+        )
+    rows, hidden = x.shape
+    # DeepEP may allocate one padding row when no local expert receives a token.
+    valid_rows = sum(counts)
+    if rows != valid_rows and not (rows == 1 and valid_rows == 0):
+        raise ValueError(
+            f"DeepEP MXFP8 expert counts sum to {valid_rows} for {rows} rows"
+        )
+    blocks = hidden // 32
+    if scale.shape not in ((rows * blocks,), (rows, blocks), (rows, blocks // 2, 2)):
+        raise ValueError(
+            f"Invalid DeepEP normal MXFP8 scales {tuple(scale.shape)} "
+            f"for {rows} rows of width {hidden}"
+        )
+    return scale.view(torch.uint8).contiguous().view(rows, blocks // 2, 2)
+
+
 @dataclass
 class RoutedTokens:
     """Output of :func:`npu_moe_init_routing`.

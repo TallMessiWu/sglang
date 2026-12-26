@@ -44,6 +44,40 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DYNAMIC_QUANT = object()
 
 
+def _mxfp8_normal_dispatch_override() -> Dict[str, str]:
+    if not envs.SGLANG_ENABLE_NPU_DEEPEP_NORMAL_MXFP8_DISPATCH.get():
+        return {}
+
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+    from sglang.srt.layers.moe import get_deepep_mode, get_moe_a2a_backend
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    if (
+        not get_moe_a2a_backend().is_deepep()
+        or not get_deepep_mode().enable_normal()
+        or get_exec().moe.deepep_dispatcher_output_dtype != "auto"
+        or envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
+    ):
+        return {}
+    # The vendor's "ops" mode also uses the default normal strategy.
+    if (
+        get_parallel().nnodes != 1
+        or not is_npu_arch35()
+        or envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.get() > 0
+        or envs.DEEP_USE_MODE.get().lower() not in ("default", "ops")
+    ):
+        logger.warning_once(
+            "Keeping BF16 normal dispatch. MXFP8 requires single-node "
+            "Ascend 950 DeepEP with the default normal strategy and no ZBAL."
+        )
+        return {}
+    if envs.MOE_EXPERT_TOKEN_NUMS_TYPE.get() != 1:
+        raise ValueError(
+            "DeepEP normal MXFP8 requires per-expert counts (MOE_EXPERT_TOKEN_NUMS_TYPE=1)."
+        )
+    return {"normal_dispatcher_output_dtype": "mxfp8"}
+
+
 def _pair_pack_mxfp_act_scale(scale: torch.Tensor) -> torch.Tensor:
     """Pack MXFP activation scales from ``[M, K/32]`` to Ascend 950 GMM layout."""
     if scale.ndim != 2:
@@ -192,7 +226,7 @@ class _NPUMoEMethodBase(FusedMoEMethodBase):
         self.quant_config = quant_config
 
     @staticmethod
-    def _set_moe_dispatch_dtype(layer: torch.nn.Module, dtype) -> None:
+    def _set_moe_dispatch_dtype(layer: torch.nn.Module, dtype, **mode_dtypes) -> None:
         """Record the dtype each path must hand to the Ascend grouped matmuls.
 
         The no-A2A path keeps it on the layer: ``npu_moe_init_routing_v2``'s
@@ -205,7 +239,9 @@ class _NPUMoEMethodBase(FusedMoEMethodBase):
         ascend_dispatch.set_dispatch_dtype(layer, dtype)
         dispatcher = getattr(layer, "dispatcher", None)
         if dispatcher is not None and hasattr(dispatcher, "set_quant_config"):
-            dispatcher.set_quant_config({"dispatcher_output_dtype": dtype})
+            dispatcher.set_quant_config(
+                {"dispatcher_output_dtype": dtype, **mode_dtypes}
+            )
 
     @staticmethod
     def _validate_weight_prefix(layer: torch.nn.Module, weight_prefix: str) -> None:
@@ -287,10 +323,6 @@ class _NPUMoEMethodBase(FusedMoEMethodBase):
 class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
     """Shared W4A8 MXFP kernels for online and ModelSlim MoE weights."""
 
-    # Dispatch wire format required by the W4A8 MXFP GMMs: low-latency
-    # dispatch quantizes activations to MXFP8 (E8M0 block scales); normal
-    # dispatch stays BF16 because Ascend 950 MXFP8 normal dispatch is intranode-only,
-    # which also preserves multi-node prefill when ``deepep-mode=auto``.
     DISPATCHER_QUANT_CONFIG = {
         "normal_dispatcher_output_dtype": "bf16",
         "low_latency_dispatcher_output_dtype": "mxfp8",
@@ -304,6 +336,9 @@ class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
     ):
         super().__init__(quant_config=None)
         self.dynamic_quant_kwargs = dynamic_quant_kwargs
+        # The checkpoint adapter reads the w13 kernel's config directly.
+        if weight_prefix != "w2" and (override := _mxfp8_normal_dispatch_override()):
+            self.DISPATCHER_QUANT_CONFIG = {**self.DISPATCHER_QUANT_CONFIG, **override}
         # Fused gmm1 (matmul + swiglu + requant in one aclnn kernel). The v2 op
         # accepts FP4 weights via weight_scale/weight_dtype — verified on Ascend 950
         # (llm/probe_mxfp4_gmm_swiglu_quant.py: same numerics as the unfused
@@ -387,8 +422,7 @@ class NPUW4A8MXFP4MoEMethod(_NPUMoEMethodBase):
         weight dtype and the e8m0 weight_scale. Returns (e4m3 activations,
         e8m0 block scale) ready for the w2 gmm.
 
-        The dispatcher hands over BF16 (see process_weights_after_loading), so
-        pertoken_scale is normally None and the activation quant happens here.
+        BF16 dispatch leaves activation quantization to this kernel.
         """
         fp4_dtype = _get_float4_e2m1fn_x2_dtype()
         if fp4_dtype is None:
@@ -1459,10 +1493,10 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         if weight_prefix == "w13":
             from sglang.srt.layers.moe import get_moe_a2a_backend
 
-            # The online/ModelSlim loading path retains BF16 DeepEP dispatch;
-            # checkpoint-specific adapters may select MXFP8 per mode instead.
             dispatcher_dtype = "bf16" if get_moe_a2a_backend().is_deepep() else "mxfp8"
-            self._set_moe_dispatch_dtype(layer, dispatcher_dtype)
+            self._set_moe_dispatch_dtype(
+                layer, dispatcher_dtype, **_mxfp8_normal_dispatch_override()
+            )
 
     def apply_fused_gmm1_swiglu(
         self,

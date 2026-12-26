@@ -1501,6 +1501,11 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
+    # Single-node DeepEP normal dispatch for experts consuming MXFP8 activations.
+    SGLANG_ENABLE_NPU_DEEPEP_NORMAL_MXFP8_DISPATCH = EnvBool(False)
+    # DeepEP vendor options that select the transport and the expert count layout.
+    DEEP_USE_MODE = EnvStr("default")
+    MOE_EXPERT_TOKEN_NUMS_TYPE = EnvInt(1)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
     SGLANG_NPU_FUSED_INDEXER_PREP = EnvBool(False)
     # Kimi-K3 attention-TP shared experts: overlap AG / MLP / RS with the

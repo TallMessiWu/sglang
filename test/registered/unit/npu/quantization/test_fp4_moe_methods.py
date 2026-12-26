@@ -11,9 +11,11 @@ register_npu_ci(est_time=1, suite="extra-a-test-npu")
 
 # Initialize the quantization registry as in model-config loading.
 import sglang.srt.layers.quantization  # noqa: F401
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.moe.activation import (
     NPUSwigluMxfp8Quant,
 )
+from sglang.srt.hardware_backend.npu.moe.routing import normal_mxfp8_scale
 from sglang.srt.hardware_backend.npu.quantization.block_fp8_moe import (
     NPUBlockFp8MoEMethod,
 )
@@ -21,6 +23,7 @@ from sglang.srt.hardware_backend.npu.quantization.fp4_moe_methods import (
     NPUW4A8MXFP4FusedMoEMethod,
 )
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+    NPUMXFP8MoEMethod,
     _pair_pack_mxfp_act_scale,
     w4a8_mxfp_gmm,
 )
@@ -34,7 +37,13 @@ from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import deepep
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.moe.utils import (
+    DeepEPMode,
+    DispatcherOutputDtype,
+    MoeA2ABackend,
+    MoeRunnerBackend,
+    get_deepep_output_dtype,
+)
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
@@ -403,6 +412,74 @@ class _OpaqueNormalBuffer(_CudaNormalBuffer):
         self.dispatched = True
         self.dispatch_kwargs = kwargs
         return torch.empty(0), torch.empty(0), torch.empty(0), [], object(), object()
+
+
+class TestDeepEPNormalMxfp8Dispatch(CustomTestCase):
+    def test_scale_pairs_preserve_bytes_and_zero_receive_padding(self):
+        """A zero-token rank can have zero or one physical storage row."""
+        for rows, counts in ((3, [2, 0, 1]), (0, [0, 0, 0]), (1, [0, 0, 0])):
+            with self.subTest(rows=rows):
+                x = torch.empty(rows, 128, dtype=torch.float8_e4m3fn)
+                raw = torch.arange(4 * rows, dtype=torch.uint8)
+                paired = normal_mxfp8_scale(
+                    x, raw.view(torch.float8_e8m0fnu), hidden_size=128, counts=counts
+                )
+                self.assertEqual(paired.shape, (rows, 2, 2))
+                self.assertTrue(torch.equal(paired.flatten(), raw))
+                self.assertEqual(paired.data_ptr(), raw.data_ptr())
+
+    def test_rejects_per_token_fp8_and_misplaced_scales(self):
+        x = torch.empty(2, 128, dtype=torch.float8_e4m3fn)
+        for scale in (None, torch.ones(2), torch.ones(4, 2, dtype=torch.uint8)):
+            with self.assertRaisesRegex(ValueError, "MXFP8"):
+                normal_mxfp8_scale(x, scale, hidden_size=128, counts=[1, 1])
+
+    def test_normal_opt_in_preserves_decode_and_bf16_override(self):
+        """Only single-node prefill may switch to MXFP8 on an MXFP8 checkpoint."""
+        for enabled, nodes, requested, expected in (
+            (True, 1, "auto", DispatcherOutputDtype.MXFP8),
+            (False, 1, "auto", DispatcherOutputDtype.BF16),
+            (True, 2, "auto", DispatcherOutputDtype.BF16),
+            (True, 1, "bf16", DispatcherOutputDtype.BF16),
+        ):
+            config = {}
+            layer = SimpleNamespace(
+                w13_weight=torch.empty(2, 64, 128, dtype=torch.float8_e4m3fn),
+                w13_weight_scale=torch.empty(2, 64, 4, dtype=torch.uint8),
+                dispatcher=SimpleNamespace(set_quant_config=config.update),
+            )
+            with (
+                self.subTest(enabled=enabled, nodes=nodes, requested=requested),
+                get_context().override_server_args(
+                    nnodes=nodes, deepep_dispatcher_output_dtype=requested
+                ),
+                envs.SGLANG_ENABLE_NPU_DEEPEP_NORMAL_MXFP8_DISPATCH.override(enabled),
+                envs.SGLANG_DEEPEP_BF16_DISPATCH.override(False),
+                envs.SGLANG_ZBAL_LOCAL_MEM_SIZE.override(0),
+                envs.MOE_EXPERT_TOKEN_NUMS_TYPE.override(1),
+                envs.DEEP_USE_MODE.override("default"),
+                patch.object(get_context().flags.moe, "deepep_mode", DeepEPMode.AUTO),
+                patch.object(
+                    get_context().flags.moe, "a2a_backend", MoeA2ABackend.DEEPEP
+                ),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=True,
+                ),
+                patch(
+                    "sglang.srt.hardware_backend.npu.quantization.moe_methods.npu_format_cast",
+                    side_effect=lambda weight: weight,
+                ),
+            ):
+                NPUMXFP8MoEMethod("w13").process_weights_after_loading(layer, "w13")
+                dispatcher = SimpleNamespace(
+                    quant_config=config, dispatch_mode=DeepEPMode.NORMAL
+                )
+                self.assertEqual(get_deepep_output_dtype(dispatcher), expected)
+                dispatcher.dispatch_mode = DeepEPMode.LOW_LATENCY
+                self.assertEqual(
+                    get_deepep_output_dtype(dispatcher), DispatcherOutputDtype.BF16
+                )
 
 
 class TestDeepEPLowLatencyMxfp8Dispatch(CustomTestCase):
