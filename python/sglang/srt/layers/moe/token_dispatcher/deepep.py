@@ -995,6 +995,43 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self.return_recv_hook = return_recv_hook
         self.device_module = torch.get_device_module()
         self.quant_config = {}
+        self.use_mxfp8_combine = (
+            _is_npu and envs.SGLANG_ENABLE_NPU_DEEPEP_LL_MXFP8_COMBINE.get()
+        )
+        self._mxfp8_combine_check_pending = self.use_mxfp8_combine
+
+    @staticmethod
+    def _validate_mxfp8_combine(buffer: Buffer) -> None:
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if _use_zbal or not is_npu_arch35():
+            raise RuntimeError("MXFP8 combine requires Ascend 950 DeepEP without ZBAL.")
+        if (
+            os.getenv("MOE_ENABLE_CCU", "0") != "0"
+            or os.getenv("MOE_SHARED_EXPERT_RANK_NUM", "0") != "0"
+        ):
+            raise RuntimeError(
+                "MXFP8 combine requires standard EP with MOE_ENABLE_CCU=0 "
+                "and MOE_SHARED_EXPERT_RANK_NUM=0."
+            )
+        try:
+            flag = inspect.signature(buffer.low_latency_combine).parameters["use_mxfp8"]
+            strategy = buffer.low_latency_strategy.get_name()
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError(
+                "MXFP8 combine requires DeepEP with low_latency_combine(use_mxfp8=...)."
+            ) from exc
+        # Mode 3 is E4M3 in the custom DeepEP kernel but E5M2 in the CANN op.
+        if strategy != "default":
+            raise RuntimeError(
+                f"MXFP8 combine requires the default DeepEP strategy, got {strategy!r}."
+            )
+        if flag.kind not in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            raise RuntimeError("DeepEP must accept use_mxfp8 as a keyword argument.")
+        logger.info_once("Using DeepEP low-latency MXFP8 E4M3 combine on Ascend 950.")
 
     def dispatch_a(
         self,
@@ -1002,6 +1039,9 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         topk_output: TopKOutput,
     ):
         buffer = self._get_buffer()
+        if self._mxfp8_combine_check_pending:
+            self._validate_mxfp8_combine(buffer)
+            self._mxfp8_combine_check_pending = False
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         if not (_is_npu and not _use_zbal):
             # GPU DeepEP requires int64 expert ids. The NPU LL dispatch /
@@ -1203,13 +1243,13 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
             ctx = torch.cuda.stream(overlap_args.stream)
 
             if is_blackwell():
-                overlap_args_dict = dict(
+                combine_kwargs = dict(
                     overlap=overlap_args.overlap,
                     src_signals=overlap_args.signal,
                     src_signal_expect_value=overlap_args.threshold,
                 )
             else:
-                overlap_args_dict = dict(
+                combine_kwargs = dict(
                     overlap=overlap_args.overlap,
                     packed_recv_count=self.packed_recv_count,
                     comp_signal=overlap_args.signal,
@@ -1218,7 +1258,15 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                     num_sms=overlap_args.num_sms,
                 )
         else:
-            overlap_args_dict = {}
+            combine_kwargs = {}
+
+        if self.use_mxfp8_combine:
+            if hidden_states.dtype != torch.bfloat16:
+                raise RuntimeError(
+                    "DeepEP MXFP8 combine requires BF16 expert outputs, "
+                    f"got {hidden_states.dtype}."
+                )
+            combine_kwargs["use_mxfp8"] = True
 
         with ctx:
             _deepep_precompile_tp_barrier()
@@ -1229,7 +1277,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
                 handle=self.handle,
                 async_finish=not self.return_recv_hook,
                 return_recv_hook=self.return_recv_hook,
-                **overlap_args_dict,
+                **combine_kwargs,
             )
 
         self.packed_recv_count = self.handle = None
