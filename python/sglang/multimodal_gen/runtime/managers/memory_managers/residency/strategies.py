@@ -542,14 +542,14 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
             tensor.device.type != "cpu"
             for tensor in chain(module.parameters(), module.buffers())
         ):
-            # A non-blocking device->host move lands in pinned host memory the
-            # size of the component. On a shared pool that pins a second copy
-            # of the weights next to the device copy still being read from
-            # -- a 57 GiB DiT took 43 GiB of shared memory in under a minute
-            # and exhausted a GB10. Take the synchronous, pageable path there.
+            # Asynchronous D2H pins a component-sized host copy. This can
+            # exhaust the NPU host allocator or double pressure on shared memory.
             module.to(
                 "cpu",
-                non_blocking=not current_platform.device_shares_host_memory(),
+                non_blocking=not (
+                    current_platform.is_npu()
+                    or current_platform.device_shares_host_memory()
+                ),
             )
         # the module is whole on the host, but a cast it missed is still pending
         if module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:

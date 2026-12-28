@@ -698,6 +698,29 @@ _requires_accelerator = pytest.mark.skipif(
     reason="requires an accelerator",
 )
 
+
+@pytest.mark.skipif(current_platform.is_cpu(), reason="requires an accelerator")
+def test_npu_component_offload_without_pinned_host_capacity(monkeypatch):
+    """Offloading a complete NPU component must work without a pinned host copy."""
+    module = torch.nn.Linear(4, 4)
+    expected = module.weight.detach().clone()
+    module.to(current_platform.get_local_torch_device())
+    move = module.to
+
+    def without_pinned_memory(device, *, non_blocking=False):
+        if non_blocking:
+            raise torch.OutOfMemoryError("pinned host memory exhausted")
+        return move(device)
+
+    monkeypatch.setattr(current_platform, "is_npu", lambda: True)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    monkeypatch.setattr(module, "to", without_pinned_memory)
+    ComponentOffloadStrategy().finish_use(
+        module, ComponentUse("denoise", "transformer"), ResidencyState()
+    )
+    torch.testing.assert_close(module.weight, expected)
+
+
 # meta replaces each Parameter on a move; CUDA and MPS set .data on it instead
 _ROLLBACK_DEVICES = [
     "meta",
